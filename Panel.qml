@@ -2,11 +2,9 @@
 // Structure and property names follow ky.jellyfin-nowplaying, which is the working
 // reference for Omarchy's bar-widget contract on this machine.
 import QtQuick
-import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
-import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 Panel {
@@ -15,29 +13,43 @@ Panel {
   ipcTarget: "ky.seerr-requests"
   manageIpc: false
 
+  // Bar orientation and geometry from PluginBarApi (Panel does not inherit BarWidget).
+  property string fixedEdge: "center"
+  readonly property bool vertical: bar ? bar.vertical : false
+  readonly property int barSize: (bar && bar.barSize > 0)
+    ? bar.barSize
+    : (vertical ? Style.bar.sizeVertical : Style.bar.sizeHorizontal)
+
   // ⛔ WITHOUT THESE THE WIDGET IS INVISIBLE. A Panel with no implicit size gets
-  // allocated zero width by the bar: it loads, runs, logs nothing fatal, and simply
-  // never appears. Empty queue -> zero width, which is how "quiet when there is
-  // nothing to approve" is honestly expressed; a FAULT keeps its width, so broken
-  // never looks like an empty queue. A failure that has NOT yet faulted is still
-  // undecided, and stays zero-width ONLY while there is nothing to show -- which
+  // allocated zero extent by the bar: it loads, runs, logs nothing fatal, and simply
+  // never appears. Empty queue -> zero extent along the bar, which is how "quiet
+  // when there is nothing to approve" is honestly expressed; a FAULT keeps its slot,
+  // so broken never looks like an empty queue. A failure that has NOT yet faulted is
+  // still undecided, and stays hidden ONLY while there is nothing to show -- which
   // is the case at boot, before the first poll has ever landed. Once the widget
   // holds requests it keeps showing them (marked stale) through a failing poll,
   // so a mid-session blip cannot make it vanish, and approving a request cannot
   // collapse the anchor the popout is hanging off.
-  implicitWidth: (seerr.ok && seerr.pending === 0 && root.hideWhenEmpty)
-                 || (!seerr.ok && !seerr.faulted && seerr.count === 0)
-                 ? 0 : button.implicitWidth
-  implicitHeight: button.implicitHeight
+  readonly property bool barButtonShown: !((seerr.ok && seerr.pending === 0 && root.hideWhenEmpty)
+                                           || (!seerr.ok && !seerr.faulted && seerr.count === 0))
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  // Collapse along the bar's main axis (width on horizontal bars, height on
+  // vertical bars) while keeping the cross-axis matched to root.barSize.
+  implicitWidth: root.vertical
+                 ? root.barSize
+                 : (root.barButtonShown ? button.implicitWidth : 0)
+  implicitHeight: root.vertical
+                  ? (root.barButtonShown ? button.implicitHeight : 0)
+                  : root.barSize
+
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   // The `bar` object handed to a widget exposes foreground/urgent/fontFamily but not
-  // background or accent -- reading those off it yields undefined, which QML assigns
-  // as black and only reports as a runtime warning. Both come from the theme
-  // singleton instead, which is also what recolours them on a theme change.
-  readonly property color background: Color.bar.background
-  readonly property color accent: Color.accent
+  // accent -- reading that off it yields undefined, which QML assigns as black and
+  // only reports as a runtime warning. Both come from the theme singleton instead,
+  // which is also what recolours them on a theme change.
+  readonly property color background: Commons.Color.bar.background
+  readonly property color accent: Commons.Color.accent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
@@ -55,7 +67,7 @@ Panel {
     if (s < 3600) return Math.round(s / 60) + "m ago"
     if (s < 86400) return Math.round(s / 3600) + "h ago"
     if (s < 604800) return Math.round(s / 86400) + "d ago"
-    return new Date(t).toLocaleDateString(Qt.locale(), Locale.ShortFormat)
+    return new Date(t).toLocaleDateString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)
   }
 
   SeerrService {
@@ -67,6 +79,8 @@ Panel {
   BarIconButton {
     id: button
     anchors.fill: parent
+    // A zero-extent slot still paints its icon over the neighbours in 4.5+.
+    visible: root.barButtonShown
     bar: root.bar
     // BarIconButton renders `iconComponent` through a Loader and hides the glyph Text
     // when it is non-null (BarIconButton.qml:32), so `text` must stay empty or both
@@ -75,8 +89,9 @@ Panel {
     // than sitting beside it -- there is no room beside it to sit in.
     text: ""
     iconComponent: Component {
+      // No anchors: Omarchy 4.5+'s BarIconContent sizes an unsized wrapper to the
+      // icon canvas itself. anchors.fill on the Loader collapses it to 0x0.
       Item {
-        anchors.fill: parent
 
         Image {
           anchors.fill: parent

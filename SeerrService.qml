@@ -1,7 +1,6 @@
 // Owns the poll, the parsed state, and the approve/decline calls.
 // Knows nothing about how any of it is drawn.
 import QtQuick
-import Quickshell
 import Quickshell.Io
 
 Item {
@@ -50,7 +49,7 @@ Item {
         var raw = this.text ? this.text.trim() : ""
         if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
         try {
-          var d = JSON.parse(raw)
+          let d = JSON.parse(raw)
           svc.ok = !!d.ok
           svc.error = d.error ? String(d.error) : ""
           if (d.ok) {
@@ -89,7 +88,7 @@ Item {
           // looks like success leaves the requester waiting on a queue you believe
           // you cleared -- the one outcome worth being slow to avoid.
           svc.failedId = svc.busyId
-          var msg = "failed"
+          let msg = "failed"
           try { msg = JSON.parse(raw).error || "failed" } catch (e) {}
           svc.actionError = String(msg)
         }
