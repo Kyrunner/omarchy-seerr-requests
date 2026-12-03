@@ -40,12 +40,43 @@ Item {
     return pending === 1 ? "1 request needs approval" : pending + " requests need approval"
   }
 
+  // Defensive cap matching poll.py's MAX_ITEMS, plus a hard outer deadline
+  // backstop (poll.py enforces its own 15s whole-poll deadline; this kills the
+  // worker if it ever wedges past that, e.g. on a hung DNS lookup).
+  readonly property int maxItems: 50
+  readonly property int pollTimeoutMs: 20000
+  property bool pollTimedOut: false
+
+  Timer {
+    id: pollWatchdog
+    interval: svc.pollTimeoutMs
+    running: false
+    repeat: false
+    onTriggered: {
+      if (!poll.running) return
+      svc.pollTimedOut = true
+      svc.stale = svc.count > 0
+      svc.ok = false
+      svc.error = "poll timed out"
+      readiness.failed()
+      poll.running = false
+    }
+  }
+
   Process {
     id: poll
     command: ["bash", svc.pluginDir + "/backend.sh", svc.notifyOnNew ? "--notify" : "poll"]
     running: false
+    onRunningChanged: {
+      if (!running) pollWatchdog.stop()
+    }
     stdout: StdioCollector {
       onStreamFinished: {
+        pollWatchdog.stop()
+        if (svc.pollTimedOut) {
+          svc.pollTimedOut = false
+          return
+        }
         var raw = this.text ? this.text.trim() : ""
         if (raw === "") { svc.stale = svc.count > 0; svc.ok = false; svc.error = "no output"; readiness.failed(); return }
         try {
@@ -53,9 +84,11 @@ Item {
           svc.ok = !!d.ok
           svc.error = d.error ? String(d.error) : ""
           if (d.ok) {
+            var items = Array.isArray(d.requests) ? d.requests : []
+            var overLimit = items.length > svc.maxItems
             svc.pending = d.pending || 0
-            svc.requests = d.requests || []
-            svc.truncated = !!d.truncated
+            svc.requests = overLimit ? items.slice(0, svc.maxItems) : items
+            svc.truncated = !!d.truncated || overLimit
             svc.endpoint = d.endpoint ? String(d.endpoint) : ""
             svc.stale = false
             readiness.succeeded()
@@ -98,7 +131,12 @@ Item {
     }
   }
 
-  function refresh() { if (!poll.running) poll.running = true }
+  function refresh() {
+    if (poll.running) return
+    svc.pollTimedOut = false
+    pollWatchdog.restart()
+    poll.running = true
+  }
 
   function act(verb, id) {
     if (action.running || busyId !== 0) return

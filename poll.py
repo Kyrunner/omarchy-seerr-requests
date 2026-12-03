@@ -59,6 +59,13 @@ PUBLIC_TIMEOUT = 10
 MAX_ITEMS = 50
 POSTER_BASE = "https://image.tmdb.org/t/p/w185"
 
+# Whole-poll wall-clock budget (monotonic seconds) and notification bounds.
+# Keeps a slow, stalled, or hostile server (or a wedged notification daemon)
+# from occupying the single poll worker across refresh intervals.
+POLL_DEADLINE_SEC = 15.0
+NOTIFY_TIMEOUT = 5.0
+MAX_NOTIFICATIONS = 5
+
 # A reply is read up to this many bytes and no further. The largest real one is a
 # page of MAX_ITEMS requests, a few hundred KB; anything past this is not Seerr.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -78,6 +85,37 @@ class AuthError(Exception):
 class EndpointRefused(Exception):
     """The endpoint is not one the key may be sent to, or its reply is not one we
     will parse. The message is what the widget shows."""
+
+
+class PollTimeout(Exception):
+    """The whole-poll deadline expired before the operation completed."""
+
+
+_deadline = None
+
+
+def _start_deadline(seconds=None):
+    """Start (or reset) the monotonic whole-poll deadline."""
+    global _deadline
+    limit = POLL_DEADLINE_SEC if seconds is None else seconds
+    _deadline = None if limit is None else (time.monotonic() + limit)
+
+
+def _remaining():
+    """Seconds left before the active deadline, or None if no deadline is set."""
+    if _deadline is None:
+        return None
+    return _deadline - time.monotonic()
+
+
+def _effective_timeout(timeout):
+    """Clamp a per-call socket timeout to the remaining whole-poll budget."""
+    rem = _remaining()
+    if rem is None:
+        return timeout
+    if rem <= 0:
+        raise PollTimeout("poll timed out")
+    return rem if timeout is None else min(timeout, rem)
 
 
 # Loopback, RFC 1918, link-local, carrier-grade NAT (overlay VPNs) and IPv6 ULA.
@@ -128,9 +166,11 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
         for af, socktype, proto, _canonname, sockaddr in infos:
             sock = None
             try:
+                base_tmo = None if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+                eff_tmo = _effective_timeout(base_tmo)
                 sock = socket.socket(af, socktype, proto)
-                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
-                    sock.settimeout(self.timeout)
+                if eff_tmo is not None:
+                    sock.settimeout(eff_tmo)
                 if self.source_address:
                     sock.bind(self.source_address)
                 sock.connect(sockaddr)
@@ -142,10 +182,17 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                     pass
                 self.sock = sock
                 return
-            except EndpointRefused:
+            except (EndpointRefused, PollTimeout):
                 if sock is not None:
                     sock.close()
                 raise
+            except (socket.timeout, TimeoutError) as e:
+                last_err = e
+                if sock is not None:
+                    sock.close()
+                rem = _remaining()
+                if rem is not None and rem <= 0:
+                    raise PollTimeout("poll timed out")
             except OSError as e:
                 last_err = e
                 if sock is not None:
@@ -206,29 +253,72 @@ def _validate_url(which, url):
             raise EndpointRefused(_HTTP_PRIVATE_MSG)
 
 
+def _read_bounded(resp, timeout):
+    """Read up to MAX_RESPONSE_BYTES within the remaining poll deadline.
+
+    Uses read1() so each iteration performs at most one socket recv() and
+    re-clamps the socket timeout against the monotonic deadline, preventing a
+    trickle/slowloris server from stretching one response past the budget.
+    """
+    read_fn = getattr(resp, "read1", resp.read)
+    raw_fp = getattr(resp, "fp", None)
+    sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+    chunks = []
+    total = 0
+    while True:
+        eff = _effective_timeout(timeout)
+        if sock is not None:
+            try:
+                sock.settimeout(eff)
+            except OSError:
+                pass
+        try:
+            chunk = read_fn(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+        except (socket.timeout, TimeoutError):
+            rem = _remaining()
+            if rem is not None and rem <= 0:
+                raise PollTimeout("poll timed out")
+            raise
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_RESPONSE_BYTES:
+            raise EndpointRefused("response too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _call(which, base, path, method, timeout):
     url = base + path
     # `public_url` must always be HTTPS. Plain HTTP is allowed only for `url`
     # when the actual connected address is private or loopback, enforced here
     # for literal IPs and on the socket in _PrivateHTTPConnection for hostnames.
     _validate_url(which, url)
+    eff = _effective_timeout(timeout)
     req = urllib.request.Request(
         url,
         method=method,
         headers={"X-Api-Key": API_KEY, "Accept": "application/json"},
     )
     try:
-        with _OPENER.open(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=eff) as r:
             if r.geturl() != url:
                 raise EndpointRefused("redirected")
-            raw = r.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_RESPONSE_BYTES:
-                raise EndpointRefused("response too large")
-            raw = raw.decode("utf-8")
+            raw = _read_bounded(r, eff).decode("utf-8")
             return json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
             raise AuthError("auth failed")
+        raise
+    except (socket.timeout, TimeoutError):
+        rem = _remaining()
+        if rem is not None and rem <= 0:
+            raise PollTimeout("poll timed out")
+        raise
+    except urllib.error.URLError as e:
+        rem = _remaining()
+        if rem is not None and rem <= 0 and isinstance(e.reason, (socket.timeout, TimeoutError)):
+            raise PollTimeout("poll timed out")
         raise
 
 
@@ -267,7 +357,7 @@ def api(path, method="GET"):
             if which != state.get("which") or which == "public":
                 save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
             return result
-        except AuthError:
+        except (AuthError, PollTimeout):
             raise      # not an endpoint problem; do not hammer the public edge with it
         except Exception as e:
             last = e
@@ -293,6 +383,8 @@ def api_or_die(path):
         return api(path)
     except AuthError:
         die("auth failed")
+    except PollTimeout:
+        die("poll timed out")
     except EndpointRefused as e:
         die(str(e))
     except urllib.error.HTTPError as e:
@@ -438,20 +530,27 @@ def resolve_title(media_type, tmdb_id, titles):
     if key in titles:
         return titles[key]
 
+    rem = _remaining()
+    if rem is not None and rem <= 0:
+        return {"title": "TMDB %s" % tmdb_id, "year": "", "poster": "", "resolved": False}
+
     kind = "tv" if media_type == "tv" else "movie"
     try:
         d = api("/api/v1/%s/%d" % (kind, tmdb_id))
     except Exception:
-        # A detail lookup that fails must not sink the whole poll -- the request
-        # still needs approving, and the id is enough to act on.
+        # A detail lookup that fails or hits the poll deadline must not sink the
+        # whole poll -- the request still needs approving, and the id is enough
+        # to act on.
+        return {"title": "TMDB %s" % tmdb_id, "year": "", "poster": "", "resolved": False}
+    if not isinstance(d, dict):
         return {"title": "TMDB %s" % tmdb_id, "year": "", "poster": "", "resolved": False}
 
     date = d.get("releaseDate") or d.get("firstAirDate") or ""
     poster = d.get("posterPath") or ""
     entry = {
         "title": d.get("title") or d.get("name") or ("TMDB %s" % tmdb_id),
-        "year": date[:4],
-        "poster": (POSTER_BASE + poster) if poster else "",
+        "year": str(date)[:4],
+        "poster": (POSTER_BASE + poster) if isinstance(poster, str) and poster else "",
         "resolved": True,
     }
     titles[key] = entry
@@ -460,27 +559,64 @@ def resolve_title(media_type, tmdb_id, titles):
 
 def season_label(seasons):
     """[{seasonNumber:2},{seasonNumber:3}] -> 'S2, S3'."""
-    nums = sorted({s.get("seasonNumber") for s in seasons or [] if s.get("seasonNumber") is not None})
+    if not isinstance(seasons, list):
+        return ""
+    nums = set()
+    for s in seasons[:MAX_ITEMS]:
+        if isinstance(s, dict):
+            n = s.get("seasonNumber")
+            if isinstance(n, int) and not isinstance(n, bool):
+                nums.add(n)
     if not nums:
         return ""
-    return ", ".join("S%d" % n for n in nums)
+    return ", ".join("S%d" % n for n in sorted(nums))
+
+
+def _send_notification(body):
+    rem = _remaining()
+    if rem is not None and rem <= 0:
+        return False
+    timeout = NOTIFY_TIMEOUT if rem is None else min(NOTIFY_TIMEOUT, rem)
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Seerr", "-u", "normal", "Request needs approval", body],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    except Exception:
+        pass  # a missing or broken notify-send must not break the poll
+    return True
 
 
 def notify(items):
-    for it in items:
+    if not items:
+        return
+    # Cap per-poll notifications so a burst (or a server returning many items)
+    # cannot flood the notification daemon or stall the poll worker.
+    if len(items) > MAX_NOTIFICATIONS:
+        shown = items[:MAX_NOTIFICATIONS - 1]
+        extra = len(items) - len(shown)
+    else:
+        shown = items
+        extra = 0
+
+    for it in shown:
         body = "%s requested %s" % (it["requested_by"], it["title"])
         if it["year"]:
             body += " (%s)" % it["year"]
         if it["seasons"]:
             body += " — %s" % it["seasons"]
-        try:
-            subprocess.run(
-                ["notify-send", "-a", "Seerr", "-u", "normal", "Request needs approval", body],
-                timeout=5,
-                check=False,
-            )
-        except Exception:
-            pass  # a missing notify-send must not break the poll
+        if not _send_notification(body):
+            return
+
+    if extra:
+        noun = "request" if extra == 1 else "requests"
+        _send_notification("%d more %s need approval" % (extra, noun))
 
 
 def act(verb, req_id):
@@ -495,6 +631,8 @@ def act(verb, req_id):
         api("/api/v1/request/%s/%s" % (req_id, verb), method="POST")
     except AuthError:
         out({"ok": False, "error": "auth failed"}, 1)
+    except PollTimeout:
+        out({"ok": False, "error": "timed out"}, 1)
     except EndpointRefused as e:
         out({"ok": False, "error": str(e)}, 1)
     except urllib.error.HTTPError as e:
@@ -510,11 +648,19 @@ def main():
     if not URL or not API_KEY:
         die("not configured")
 
+    _start_deadline(POLL_DEADLINE_SEC)
+
     if len(sys.argv) > 1 and sys.argv[1] in ("approve", "decline"):
         act(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "")
 
     counts = api_or_die("/api/v1/request/count")
-    pending = int(counts.get("pending") or 0)
+    if not isinstance(counts, dict):
+        counts = {}
+    raw_pending = counts.get("pending")
+    try:
+        pending = max(0, int(raw_pending)) if raw_pending is not None and not isinstance(raw_pending, bool) else 0
+    except (TypeError, ValueError):
+        pending = 0
 
     if pending == 0:
         # Prune so a request approved elsewhere cannot re-notify if it somehow
@@ -525,21 +671,41 @@ def main():
         return
 
     data = api_or_die("/api/v1/request?filter=pending&sort=added&take=%d" % MAX_ITEMS)
-    results = data.get("results") or []
+    raw_results = data.get("results") if isinstance(data, dict) else None
+    if not isinstance(raw_results, list):
+        raw_results = []
+    # Enforce MAX_ITEMS before processing: a server ignoring `take` must never
+    # trigger unbounded detail lookups, notifications, or UI rows.
+    over_limit = len(raw_results) > MAX_ITEMS
+    pending = max(pending, len(raw_results))
+    results = [r for r in raw_results[:MAX_ITEMS] if isinstance(r, dict)]
 
     titles = load_json(TITLES_FILE, {})
+    if not isinstance(titles, dict):
+        titles = {}
     titles_before = len(titles)
     out = []
 
     for r in results:
-        media = r.get("media") or {}
+        media = r.get("media")
+        if not isinstance(media, dict):
+            media = {}
         tmdb_id = media.get("tmdbId")
         media_type = media.get("mediaType") or r.get("type") or "movie"
-        by = r.get("requestedBy") or {}
+        if not isinstance(media_type, str):
+            media_type = "movie"
+        by = r.get("requestedBy")
+        if not isinstance(by, dict):
+            by = {}
 
-        if tmdb_id:
-            info = resolve_title(media_type, int(tmdb_id), titles)
-            web = "%s/%s/%s" % (WEB_BASE, "tv" if media_type == "tv" else "movie", tmdb_id)
+        try:
+            tmdb_num = int(tmdb_id) if tmdb_id is not None and not isinstance(tmdb_id, bool) else 0
+        except (TypeError, ValueError):
+            tmdb_num = 0
+
+        if tmdb_num > 0:
+            info = resolve_title(media_type, tmdb_num, titles)
+            web = "%s/%s/%d" % (WEB_BASE, "tv" if media_type == "tv" else "movie", tmdb_num)
         else:
             info = {"title": "Unknown item", "year": "", "poster": "", "resolved": False}
             web = "%s/requests" % WEB_BASE
@@ -567,7 +733,7 @@ def main():
         # has been sitting there for days is noise, not news.
         save_json(SEEN_FILE, ids)
     else:
-        seen = set(seen_raw)
+        seen = set(seen_raw) if isinstance(seen_raw, list) else set()
         fresh = [o for o in out if o["id"] not in seen]
         # The seen-set is always updated, even with notifications off, so turning
         # them on later announces what arrives next -- not the whole backlog.
@@ -579,7 +745,7 @@ def main():
         "ok": True,
         "pending": pending,
         "requests": out,
-        "truncated": pending > len(out),
+        "truncated": pending > len(out) or over_limit,
         "endpoint": current_endpoint(),
     }))
 

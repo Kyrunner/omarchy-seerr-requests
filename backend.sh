@@ -78,7 +78,7 @@ PY
 run_py() {
   SEERR_URL="$URL" SEERR_PUBLIC_URL="$PUBLIC_URL" SEERR_API_KEY="$API_KEY" \
     SEERR_WEB_BASE="$WEB_BASE" SEERR_NOTIFY="${NOTIFY:-0}" \
-    python3 "$DIR/poll.py" "$@"
+    exec python3 "$DIR/poll.py" "$@"
 }
 
 case "${1:-poll}" in

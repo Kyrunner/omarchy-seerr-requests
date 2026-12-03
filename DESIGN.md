@@ -103,9 +103,18 @@ already cleared.
 day is resolved once rather than 1,440 times. Cache entries are immutable
 (a film's title and year do not change) and keyed `<mediaType>:<tmdbId>`.
 
+Both the requested page size (`MAX_ITEMS = 50`) and a whole-poll monotonic
+deadline (`POLL_DEADLINE_SEC = 15.0`) are enforced client-side: `poll.py`
+slices `results` to `MAX_ITEMS` before making any detail lookup or notification,
+bounds every socket read and `notify-send` call to the remaining deadline
+(falling back to cached or `TMDB <id>` entries if detail lookups exhaust the
+budget), and `SeerrService.qml` enforces the same 50-item cap on rendered UI
+rows plus a 20s watchdog timer that terminates a stalled poll worker.
+
 ## Notifications
 
-New pending request IDs fire one `notify-send`:
+New pending request IDs fire `notify-send` (capped at 5 per poll, collapsing
+any overflow into a single summary toast, and bounded by the poll deadline):
 
 > **Seerr request** — user requested *Night of the Living Dead* (1968)
 
