@@ -148,10 +148,11 @@ how the two-tier polling works, and where the N+1 on title lookups comes from.
 ## Icon
 
 `seerr.svg` is from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons)
-(Apache 2.0), where it is the `seerr` icon. The alternative `jellyseerr` icon in
+(Apache-2.0 — see `LICENSE-APACHE-2.0`), where it is the `seerr` icon. The alternative `jellyseerr` icon in
 that set is a purple jellyfish, near-identical to the Jellyfin widget sitting
 beside it in this bar — and two purple jellyfish next to each other tell you
 nothing apart. The orb is also the correct mark now that the project is Seerr.
+Plugin code is MIT — see `LICENSE`.
 
 ## Preview image
 
