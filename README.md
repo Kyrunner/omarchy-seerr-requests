@@ -104,8 +104,8 @@ Everything here is already present on a stock Omarchy install:
 |---|---|
 | Seerr | The server this talks to. Developed against **3.4.1**. Seerr is the merged successor to Overseerr and Jellyseerr; older Jellyseerr installs should migrate first. |
 | `bash`, `timeout` | Config wrapper and outer 18s worker deadline (`timeout` from GNU coreutils; falls back to direct `exec` if absent) |
-| `python3` | All read-only verified-HTTPS `GET` calls, JSON parsing, state caching, and notification dispatch. Standard library only — nothing to `pip install`. |
-| `libnotify` | `notify-send`, for the new-request toast. Missing it degrades to no toasts rather than breaking the poll. |
+| `python3` | All read-only verified-HTTPS `GET` calls, JSON parsing, state caching, and direct session D-Bus notification dispatch. Standard library only — nothing to `pip install`. |
+| Desktop notifications | Any Freedesktop `org.freedesktop.Notifications` daemon on the user's session D-Bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`). `poll.py` speaks directly to the session D-Bus Unix socket (never spawning `notify-send`, so requester and media details never appear in process arguments). Missing a daemon degrades cleanly to no toasts rather than breaking the poll. |
 
 The bar icon is an SVG, which needs `qt6-svg` — already a hard dependency of
 `quickshell`, so if the Omarchy shell runs at all, this renders.

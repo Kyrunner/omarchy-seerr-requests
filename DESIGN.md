@@ -140,7 +140,7 @@ monotonic deadline (`POLL_DEADLINE_SEC = 14.0`, backed by OS `SIGALRM`) are
 enforced client-side: `poll.py` slices `results` to `MAX_ITEMS` before making any
 detail lookup or notification, enforces the single monotonic deadline across DNS
 resolution, TCP connect, TLS handshake, request send, response headers, response
-body, and `notify-send` (falling back to cached or `TMDB <id>` entries if detail
+body, and desktop notification IPC (falling back to cached or `TMDB <id>` entries if detail
 lookups exhaust the budget), `backend.sh` wraps `poll.py` in `timeout
 --foreground -k 2 18` (emitting clean timeout JSON on exit 124/137 or `SIGTERM`),
 and `SeerrService.qml` enforces the same 50-item cap on rendered UI rows plus a
@@ -149,10 +149,15 @@ refresh requested mid-poll runs as soon as the active poll finishes).
 
 ## Notifications
 
-New pending request IDs fire `notify-send -a Seerr -u normal -- "Request needs approval" <body>`
-(capped at 5 per poll, collapsing any overflow into a single summary toast,
-bounded by the poll deadline, with control characters stripped, `<`/`>`/`&`
-escaped, and body capped at 300 characters):
+New pending request IDs are sent directly over the user's local `AF_UNIX` D-Bus
+session bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`, with
+`SO_PEERCRED` peer-UID verification) via `org.freedesktop.Notifications.Notify`
+(`app_name="Seerr"`, `urgency=normal`, `summary="Request needs approval"`).
+`poll.py` never spawns `notify-send` or any helper process, so requester names
+and media details never appear in process arguments. Notifications are capped
+at 5 per poll (collapsing any overflow into a single summary toast), bounded by
+the poll deadline, with control characters stripped, `<`/`>`/`&` escaped, and
+body capped at 300 characters:
 
 > **Request needs approval** — user requested Night of the Living Dead (1968)
 

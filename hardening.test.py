@@ -17,6 +17,7 @@ import re
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1025,9 +1026,204 @@ class HardeningTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
-    # ---- 4. notify-send safety, URL/poster/field caps, titles & seen ---------
+    # ---- 4. D-Bus notification IPC safety, URL/poster/field caps, titles & seen
 
-    def test_notify_send_double_dash_escaping_and_cap(self):
+    @staticmethod
+    def _decode_notify_body(raw):
+        pos = 0
+
+        def align(n):
+            nonlocal pos
+            rem = pos % n
+            if rem:
+                pos += n - rem
+
+        def read_u32():
+            nonlocal pos
+            align(4)
+            val = struct.unpack_from("<I", raw, pos)[0]
+            pos += 4
+            return val
+
+        def read_i32():
+            nonlocal pos
+            align(4)
+            val = struct.unpack_from("<i", raw, pos)[0]
+            pos += 4
+            return val
+
+        def read_str():
+            nonlocal pos
+            n = read_u32()
+            s = raw[pos : pos + n].decode("utf-8")
+            assert raw[pos + n] == 0
+            pos += n + 1
+            return s
+
+        app_name = read_str()
+        replaces_id = read_u32()
+        app_icon = read_str()
+        summary = read_str()
+        body = read_str()
+        actions_len = read_u32()
+        assert actions_len == 0
+        hints_len = read_u32()
+        align(8)
+        hints_end = pos + hints_len
+        hints = {}
+        while pos < hints_end:
+            align(8)
+            k = read_str()
+            sig_len = raw[pos]
+            pos += 1
+            sig = raw[pos : pos + sig_len].decode("ascii")
+            pos += sig_len + 1
+            assert sig == "y"
+            v = raw[pos]
+            pos += 1
+            hints[k] = v
+        assert pos == hints_end
+        expire_timeout = read_i32()
+        assert pos == len(raw)
+        return {
+            "app_name": app_name,
+            "replaces_id": replaces_id,
+            "app_icon": app_icon,
+            "summary": summary,
+            "body": body,
+            "hints": hints,
+            "expire_timeout": expire_timeout,
+        }
+
+    @staticmethod
+    def _build_dbus_reply(msg_type, serial, reply_serial, body=b"", sig=""):
+        fields = bytearray()
+        poll._dbus_pack_header_field(fields, 5, "u", reply_serial)
+        if msg_type == 3:
+            poll._dbus_pack_header_field(
+                fields, 4, "s", "org.freedesktop.DBus.Error.ServiceUnknown"
+            )
+        if sig:
+            poll._dbus_pack_header_field(fields, 8, "g", sig)
+        hdr = bytearray(
+            struct.pack("<BBBBIII", ord("l"), msg_type, 0, 1, len(body), serial, len(fields))
+        )
+        hdr.extend(fields)
+        poll._dbus_align(hdr, 8)
+        hdr.extend(body)
+        return bytes(hdr)
+
+    def _start_fake_dbus(self, sock_path, mode="ok"):
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_path)
+        srv.listen(5)
+        srv.settimeout(3.0)
+        received = []
+        raw_bytes = []
+
+        def recv_exact(conn, n):
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    raise EOFError()
+                buf.extend(chunk)
+            return bytes(buf)
+
+        def read_line(conn):
+            buf = bytearray()
+            while len(buf) < 4096:
+                b = conn.recv(1)
+                if not b:
+                    raise EOFError()
+                buf.extend(b)
+                if buf.endswith(b"\r\n"):
+                    return bytes(buf[:-2])
+            raise ValueError()
+
+        def serve():
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conn.settimeout(3.0)
+            with conn:
+                if mode == "capture_raw":
+                    try:
+                        chunk = conn.recv(4096)
+                        if chunk:
+                            raw_bytes.append(chunk)
+                    except OSError:
+                        pass
+                    return
+                try:
+                    nul = recv_exact(conn, 1)
+                    assert nul == b"\x00"
+                    auth_line = read_line(conn)
+                    assert auth_line.startswith(b"AUTH EXTERNAL ")
+                    if mode == "challenge":
+                        conn.sendall(b"DATA\r\n")
+                        assert read_line(conn) == b"DATA"
+                    conn.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                    assert read_line(conn) == b"BEGIN"
+                    reply_seq = 1
+                    while True:
+                        hdr = recv_exact(conn, 16)
+                        body_len, serial, fields_len = struct.unpack("<III", hdr[4:16])
+                        pad = (-fields_len) % 8
+                        fields = recv_exact(conn, fields_len)
+                        if pad:
+                            recv_exact(conn, pad)
+                        body = recv_exact(conn, body_len) if body_len else b""
+                        if b"Hello\x00" in fields:
+                            # Send an unsolicited signal first to test skipping signals.
+                            sig_hdr = bytearray(
+                                struct.pack("<BBBBIII", ord("l"), 4, 0, 1, 0, reply_seq, 0)
+                            )
+                            reply_seq += 1
+                            conn.sendall(bytes(sig_hdr))
+                            hello_body = bytearray()
+                            poll._dbus_pack_string(hello_body, ":1.42")
+                            conn.sendall(
+                                self._build_dbus_reply(
+                                    2, reply_seq, serial, bytes(hello_body), "s"
+                                )
+                            )
+                            reply_seq += 1
+                        elif b"Notify\x00" in fields:
+                            received.append(self._decode_notify_body(body))
+                            if mode == "error":
+                                err_body = bytearray()
+                                poll._dbus_pack_string(err_body, "no daemon")
+                                conn.sendall(
+                                    self._build_dbus_reply(
+                                        3, reply_seq, serial, bytes(err_body), "s"
+                                    )
+                                )
+                                reply_seq += 1
+                            else:
+                                conn.sendall(
+                                    self._build_dbus_reply(
+                                        2, reply_seq, serial, struct.pack("<I", reply_seq), "u"
+                                    )
+                                )
+                                reply_seq += 1
+                except (EOFError, OSError):
+                    pass
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        return srv, thread, received, raw_bytes
+
+    def test_dbus_notify_ipc_no_subprocess_escaping_and_cap(self):
+        # Static guard: poll.py must never import subprocess or invoke notify-send,
+        # so requester/media details can never leak through process arguments.
+        with open(os.path.join(PLUGIN_DIR, "poll.py"), encoding="utf-8") as f:
+            poll_src = f.read()
+        self.assertNotIn("notify-send", poll_src)
+        self.assertIsNone(re.search(r"^\s*(import|from)\s+subprocess\b", poll_src, re.M))
+
+        # Runtime tripwire: a fake notify-send on PATH must never be executed.
         fake_bin = os.path.join(self.tmp.name, "notify_bin")
         os.makedirs(fake_bin, exist_ok=True)
         argv_log = os.path.join(self.tmp.name, "notify_argv.jsonl")
@@ -1041,9 +1237,14 @@ class HardeningTests(unittest.TestCase):
             )
         os.chmod(script, 0o755)
 
+        sock_path = os.path.join(self.tmp.name, "dbus.sock")
+        srv, thread, received, _ = self._start_fake_dbus(sock_path, mode="challenge")
+
         old_path = os.environ.get("PATH", "")
+        old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
         os.environ["PATH"] = fake_bin + ":" + old_path
         os.environ["ARGV_LOG"] = argv_log
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + sock_path
         try:
             poll.notify([
                 {
@@ -1056,15 +1257,25 @@ class HardeningTests(unittest.TestCase):
         finally:
             os.environ["PATH"] = old_path
             os.environ.pop("ARGV_LOG", None)
+            if old_dbus is None:
+                os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            else:
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = old_dbus
+            thread.join(timeout=2)
+            srv.close()
 
-        with open(argv_log) as f:
-            lines = [json.loads(line) for line in f.read().splitlines()]
-        self.assertEqual(len(lines), 1)
-        args = lines[0]
-        self.assertIn("--", args)
-        dd_idx = args.index("--")
-        self.assertEqual(args[dd_idx + 1], "Request needs approval")
-        body = args[dd_idx + 2]
+        # Tripwire notify-send must never have been invoked.
+        self.assertFalse(os.path.exists(argv_log))
+
+        self.assertEqual(len(received), 1)
+        msg = received[0]
+        self.assertEqual(msg["app_name"], "Seerr")
+        self.assertEqual(msg["replaces_id"], 0)
+        self.assertEqual(msg["app_icon"], "")
+        self.assertEqual(msg["summary"], "Request needs approval")
+        self.assertEqual(msg["hints"], {"urgency": 1})
+        self.assertEqual(msg["expire_timeout"], -1)
+        body = msg["body"]
         self.assertLessEqual(len(body), 300)
         self.assertNotIn("\n", body)
         self.assertNotIn("\r", body)
@@ -1072,6 +1283,68 @@ class HardeningTests(unittest.TestCase):
         self.assertNotIn(">", body)
         self.assertIn("&lt;b&gt;user&amp;1&lt;/b&gt;", body)
         self.assertIn("&lt;script&gt;", body)
+
+    def test_dbus_notify_address_filtering_peercred_and_error_degradation(self):
+        old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        old_xdg = os.environ.get("XDG_RUNTIME_DIR")
+        try:
+            # Non-unix transports and NUL-bearing paths must be refused.
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = (
+                "tcp:host=127.0.0.1,port=1234;"
+                "nonce-tcp:host=127.0.0.1,port=1235;"
+                "autolaunch:;"
+                "unix:path=/tmp/bad%00sock;"
+                "unix:path=/tmp/good%20bus,guid=abc;"
+                "unix:abstract=/tmp/abs-bus"
+            )
+            addrs = poll._dbus_session_addresses()
+            self.assertEqual(addrs, [b"/tmp/good bus", b"\x00/tmp/abs-bus"])
+
+            # Explicit non-unix DBUS_SESSION_BUS_ADDRESS does not fall back to XDG_RUNTIME_DIR.
+            os.environ["XDG_RUNTIME_DIR"] = "/run/user/9999"
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = "tcp:host=127.0.0.1,port=1234"
+            self.assertEqual(poll._dbus_session_addresses(), [])
+
+            # Unset DBUS_SESSION_BUS_ADDRESS falls back to $XDG_RUNTIME_DIR/bus.
+            os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            self.assertEqual(poll._dbus_session_addresses(), [b"/run/user/9999/bus"])
+
+            # D-Bus ERROR reply stops cleanly after first toast without raising.
+            err_sock = os.path.join(self.tmp.name, "dbus_err.sock")
+            srv_e, t_e, rec_e, _ = self._start_fake_dbus(err_sock, mode="error")
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + err_sock
+            poll.notify([
+                {"requested_by": "u1", "title": "Title 1", "year": "2026", "seasons": ""},
+                {"requested_by": "u2", "title": "Title 2", "year": "2026", "seasons": ""},
+            ])
+            t_e.join(timeout=2)
+            srv_e.close()
+            self.assertEqual(len(rec_e), 1)
+
+            # Peer UID mismatch must abort BEFORE sending AUTH or any notification data.
+            uid_sock = os.path.join(self.tmp.name, "dbus_uid.sock")
+            srv_u, t_u, _, raw_u = self._start_fake_dbus(uid_sock, mode="capture_raw")
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + uid_sock
+            orig_check = poll._DbusNotifier._check_peer_uid
+            poll._DbusNotifier._check_peer_uid = lambda _self, _sock: False
+            try:
+                poll.notify([
+                    {"requested_by": "secret-user", "title": "Secret Title", "year": "2026", "seasons": ""}
+                ])
+            finally:
+                poll._DbusNotifier._check_peer_uid = orig_check
+            t_u.join(timeout=2)
+            srv_u.close()
+            self.assertEqual(raw_u, [])
+        finally:
+            if old_dbus is None:
+                os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            else:
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = old_dbus
+            if old_xdg is None:
+                os.environ.pop("XDG_RUNTIME_DIR", None)
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = old_xdg
 
     def test_web_base_poster_fields_titles_cap_and_seen_hardening(self):
         # _validate_web_base unit checks (https:// only; plain HTTP rejected even on loopback)

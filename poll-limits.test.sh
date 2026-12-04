@@ -14,9 +14,10 @@
 #      back to "TMDB <id>" for remaining uncached items instead of blocking.
 #   4. A slowloris/trickle response on /request/count is aborted by the whole-poll
 #      deadline rather than stretching socket reads indefinitely.
-#   5. A hung notify-send is bounded by the remaining poll deadline and aborted
-#      after the first timeout instead of stalling the worker.
-#   6. SeerrService.qml enforces the same UI item cap + poll watchdog timer,
+#   5. A hung desktop notification daemon is bounded by the remaining poll
+#      deadline and aborted after the first timeout instead of stalling the worker.
+#   6. Notifications travel via direct D-Bus IPC (never spawning notify-send).
+#   7. SeerrService.qml enforces the same UI item cap + poll watchdog timer,
 #      Panel.qml routes reviews to Seerr, and backend.sh/poll.py are strictly read-only.
 set -u
 
@@ -43,12 +44,11 @@ check() {  # check <description> <expected> <actual>
 echo "oversized page size enforced before processing (end-to-end via backend.sh):"
 
 mkdir -p "$WORK/bin" "$WORK/state1/omarchy-seerr"
+# Tripwire notify-send: must never be invoked now that poll.py uses direct D-Bus IPC.
 cat >"$WORK/bin/notify-send" <<'SH'
 #!/usr/bin/env bash
-printf '%s\n' "$*" >> "$NOTIFY_LOG"
-# Deliberately write to stdout to verify poll.py redirects notify-send output
-# and never lets a notification helper corrupt stdout JSON.
-echo "NOISE_ON_STDOUT"
+printf '%s\n' "$*" >> "$NOTIFY_TRIPWIRE_LOG"
+exit 99
 SH
 chmod +x "$WORK/bin/notify-send"
 
@@ -59,12 +59,129 @@ chmod 0700 "$WORK/state1" "$WORK/state1/omarchy-seerr"
 # Run a single python driver for the end-to-end oversized page tests so port
 # allocation (port 0) never collides with anything on the host.
 E2E_OUT=$(python3 - "$PLUGIN" "$WORK" <<'PY'
-import http.server, json, os, ssl, subprocess, sys, threading
+import http.server, json, os, socket, ssl, struct, subprocess, sys, threading
 
 plugin, work = sys.argv[1], sys.argv[2]
 detail_hits = []
 count_value = [80]
 list_size = [80]
+dbus_notifs = []
+
+
+def _align(buf, n):
+    rem = len(buf) % n
+    if rem:
+        buf.extend(b"\x00" * (n - rem))
+
+
+def _pack_string(buf, s):
+    data = s.encode("utf-8")
+    _align(buf, 4)
+    buf.extend(struct.pack("<I", len(data)))
+    buf.extend(data)
+    buf.append(0)
+
+
+def _dbus_reply(serial, reply_serial, body=b"", sig=""):
+    fields = bytearray()
+    fields.extend(bytes([5, 1, ord("u"), 0]) + struct.pack("<I", reply_serial))
+    if sig:
+        _align(fields, 8)
+        fields.extend(bytes([8, 1, ord("g"), 0, len(sig)]) + sig.encode("ascii") + b"\x00")
+    hdr = bytearray(struct.pack("<BBBBIII", ord("l"), 2, 0, 1, len(body), serial, len(fields)))
+    hdr.extend(fields)
+    _align(hdr, 8)
+    hdr.extend(body)
+    return bytes(hdr)
+
+
+def _decode_notify_summary_body(raw):
+    pos = 0
+
+    def read_u32():
+        nonlocal pos
+        pos = (pos + 3) & ~3
+        v = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        return v
+
+    def read_str():
+        nonlocal pos
+        n = read_u32()
+        s = raw[pos : pos + n].decode("utf-8")
+        pos += n + 1
+        return s
+
+    _app = read_str()
+    _rep = read_u32()
+    _icon = read_str()
+    summary = read_str()
+    body = read_str()
+    return summary, body
+
+
+def _start_stub_dbus(sock_path):
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(sock_path)
+    srv.listen(5)
+    srv.settimeout(5.0)
+
+    def recv_exact(conn, n):
+        out = bytearray()
+        while len(out) < n:
+            c = conn.recv(n - len(out))
+            if not c:
+                raise EOFError()
+            out.extend(c)
+        return bytes(out)
+
+    def read_line(conn):
+        out = bytearray()
+        while len(out) < 4096:
+            b = conn.recv(1)
+            if not b:
+                raise EOFError()
+            out.extend(b)
+            if out.endswith(b"\r\n"):
+                return bytes(out[:-2])
+        raise ValueError()
+
+    def serve():
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            return
+        conn.settimeout(5.0)
+        with conn:
+            try:
+                assert recv_exact(conn, 1) == b"\x00"
+                assert read_line(conn).startswith(b"AUTH EXTERNAL ")
+                conn.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
+                assert read_line(conn) == b"BEGIN"
+                seq = 1
+                while True:
+                    hdr = recv_exact(conn, 16)
+                    body_len, serial, flen = struct.unpack("<III", hdr[4:16])
+                    pad = (-flen) % 8
+                    fields = recv_exact(conn, flen)
+                    if pad:
+                        recv_exact(conn, pad)
+                    body = recv_exact(conn, body_len) if body_len else b""
+                    if b"Hello\x00" in fields:
+                        hb = bytearray()
+                        _pack_string(hb, ":1.1")
+                        conn.sendall(_dbus_reply(seq, serial, bytes(hb), "s"))
+                        seq += 1
+                    elif b"Notify\x00" in fields:
+                        dbus_notifs.append(_decode_notify_summary_body(body))
+                        conn.sendall(_dbus_reply(seq, serial, struct.pack("<I", seq), "u"))
+                        seq += 1
+            except (EOFError, OSError):
+                pass
+
+    t = threading.Thread(target=serve, daemon=True)
+    t.start()
+    return srv, t
 
 
 def send_json(handler, obj):
@@ -115,12 +232,16 @@ cfg_path = os.path.join(work, "cfg1.json")
 with open(cfg_path, "w") as f:
     json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
 
-notify_log = os.path.join(work, "notify1.log")
+dbus_sock = os.path.join(work, "dbus1.sock")
+dbus_srv, dbus_t = _start_stub_dbus(dbus_sock)
+
+tripwire_log = os.path.join(work, "notify_tripwire.log")
 env = os.environ.copy()
 env["OMARCHY_SEERR_CONFIG"] = cfg_path
 env["XDG_STATE_HOME"] = os.path.join(work, "state1")
 env["PATH"] = os.path.join(work, "bin") + ":" + env.get("PATH", "")
-env["NOTIFY_LOG"] = notify_log
+env["NOTIFY_TRIPWIRE_LOG"] = tripwire_log
+env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + dbus_sock
 
 res = subprocess.run(
     [os.path.join(plugin, "backend.sh"), "--notify"],
@@ -129,9 +250,10 @@ res = subprocess.run(
     text=True,
     timeout=15,
 )
+dbus_t.join(timeout=2)
+dbus_srv.close()
 assert res.returncode == 0, "rc=%d stderr=%s stdout=%s" % (res.returncode, res.stderr, res.stdout)
 payload = json.loads(res.stdout)
-notifs = open(notify_log).read().splitlines() if os.path.exists(notify_log) else []
 
 report = {
     "ok": payload["ok"],
@@ -139,8 +261,9 @@ report = {
     "truncated": payload["truncated"],
     "pending": payload["pending"],
     "detail_hits": len(detail_hits),
-    "notif_count": len(notifs),
-    "summary_present": any("46 more requests need approval" in line for line in notifs),
+    "notif_count": len(dbus_notifs),
+    "summary_present": any("46 more requests need approval" in body for _s, body in dbus_notifs),
+    "notify_send_unused": not os.path.exists(tripwire_log),
 }
 
 # Case 2: /count lies (says 10), but /request returns 60 items.
@@ -179,6 +302,7 @@ check "oversized page marked truncated" "True" "$(get_field truncated)"
 check "detail lookups capped at 50 before processing" "50" "$(get_field detail_hits)"
 check "notifications capped at 5 per poll" "5" "$(get_field notif_count)"
 check "overflow collapsed into summary toast" "True" "$(get_field summary_present)"
+check "notify-send subprocess never invoked" "True" "$(get_field notify_send_unused)"
 check "under-reported /count still caps items at 50" "50" "$(get_field underreport_items)"
 check "under-reported /count still marks truncated" "True" "$(get_field underreport_truncated)"
 check "under-reported /count raises pending to observed length" "60" "$(get_field underreport_pending)"
@@ -187,7 +311,7 @@ check "under-reported /count caps detail lookups at 50" "50" "$(get_field underr
 echo "whole-poll deadline enforcement:"
 
 DEADLINE_OUT=$(python3 -B - "$PLUGIN" "$WORK" <<'PY'
-import contextlib, http.server, io, json, os, ssl, sys, threading, time
+import contextlib, http.server, io, json, os, socket, ssl, struct, sys, threading, time
 
 plugin, work = sys.argv[1], sys.argv[2]
 sys.argv = ["poll.py"]
@@ -316,17 +440,82 @@ srv_trickle.shutdown()
 
 res_trickle = json.loads(buf2.getvalue())
 
-# ---- Test C: hung notify-send bounded by remaining whole-poll deadline ----
-hang_bin = os.path.join(work, "hang_bin")
-os.makedirs(hang_bin, exist_ok=True)
-hang_log = os.path.join(work, "hang_notify.log")
-hang_script = os.path.join(hang_bin, "notify-send")
-with open(hang_script, "w") as f:
-    f.write("#!/usr/bin/env bash\necho hit >> %s\nsleep 10\n" % hang_log)
-os.chmod(hang_script, 0o755)
+# ---- Test C: hung D-Bus notification daemon bounded by remaining poll deadline
+hang_sock = os.path.join(work, "hang_dbus.sock")
+hang_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+hang_srv.bind(hang_sock)
+hang_srv.listen(5)
+hang_srv.settimeout(3.0)
+hang_hits = [0]
+stop_hang = threading.Event()
 
-old_path = os.environ.get("PATH", "")
-os.environ["PATH"] = hang_bin + ":" + old_path
+
+def _hang_dbus():
+    def recv_exact(conn, n):
+        out = bytearray()
+        while len(out) < n:
+            c = conn.recv(n - len(out))
+            if not c:
+                raise EOFError()
+            out.extend(c)
+        return bytes(out)
+
+    def read_line(conn):
+        out = bytearray()
+        while len(out) < 4096:
+            b = conn.recv(1)
+            if not b:
+                raise EOFError()
+            out.extend(b)
+            if out.endswith(b"\r\n"):
+                return bytes(out[:-2])
+        raise ValueError()
+
+    try:
+        conn, _ = hang_srv.accept()
+    except OSError:
+        return
+    conn.settimeout(3.0)
+    with conn:
+        try:
+            assert recv_exact(conn, 1) == b"\x00"
+            assert read_line(conn).startswith(b"AUTH EXTERNAL ")
+            conn.sendall(b"OK 0123456789abcdef0123456789abcdef\r\n")
+            assert read_line(conn) == b"BEGIN"
+            while True:
+                hdr = recv_exact(conn, 16)
+                body_len, serial, flen = struct.unpack("<III", hdr[4:16])
+                pad = (-flen) % 8
+                fields = recv_exact(conn, flen)
+                if pad:
+                    recv_exact(conn, pad)
+                if body_len:
+                    recv_exact(conn, body_len)
+                if b"Hello\x00" in fields:
+                    hb = bytearray()
+                    poll._dbus_pack_string(hb, ":1.1")
+                    rf = bytearray()
+                    poll._dbus_pack_header_field(rf, 5, "u", serial)
+                    poll._dbus_pack_header_field(rf, 8, "g", "s")
+                    rh = bytearray(struct.pack("<BBBBIII", ord("l"), 2, 0, 1, len(hb), 1, len(rf)))
+                    rh.extend(rf)
+                    poll._dbus_align(rh, 8)
+                    rh.extend(hb)
+                    conn.sendall(bytes(rh))
+                elif b"Notify\x00" in fields:
+                    hang_hits[0] += 1
+                    # Stall without replying until test finishes.
+                    stop_hang.wait(timeout=5.0)
+                    return
+        except (EOFError, OSError):
+            pass
+
+
+hang_thread = threading.Thread(target=_hang_dbus, daemon=True)
+hang_thread.start()
+
+old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + hang_sock
 poll.NOTIFY_TIMEOUT = 5.0
 poll._start_deadline(0.6)
 t0 = time.monotonic()
@@ -336,8 +525,14 @@ poll.notify([
     {"requested_by": "requester", "title": "Item 3", "year": "2026", "seasons": ""},
 ])
 elapsed_notify = time.monotonic() - t0
-os.environ["PATH"] = old_path
-hang_hits = len(open(hang_log).read().splitlines()) if os.path.exists(hang_log) else 0
+poll._disarm_alarm()
+stop_hang.set()
+hang_thread.join(timeout=2)
+hang_srv.close()
+if old_dbus is None:
+    os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+else:
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = old_dbus
 
 print(json.dumps({
     "slow_ok": res_slow["ok"],
@@ -350,7 +545,7 @@ print(json.dumps({
     "trickle_error": res_trickle["error"],
     "trickle_bounded_time": elapsed_trickle < 1.5,
     "notify_bounded_time": elapsed_notify < 1.5,
-    "notify_stopped_on_timeout": hang_hits == 1,
+    "notify_stopped_on_timeout": hang_hits[0] == 1,
 }))
 PY
 )
@@ -368,8 +563,8 @@ check "trickle response exits non-zero" "1" "$(get_d trickle_exit)"
 check "trickle response reports ok=false" "False" "$(get_d trickle_ok)"
 check "trickle response reports poll timed out" "poll timed out" "$(get_d trickle_error)"
 check "trickle response aborted within deadline" "True" "$(get_d trickle_bounded_time)"
-check "hung notify-send bounded by remaining poll deadline" "True" "$(get_d notify_bounded_time)"
-check "hung notify-send aborts remaining toasts after first timeout" "True" "$(get_d notify_stopped_on_timeout)"
+check "hung D-Bus notification daemon bounded by remaining poll deadline" "True" "$(get_d notify_bounded_time)"
+check "hung D-Bus notification daemon aborts remaining toasts after first timeout" "True" "$(get_d notify_stopped_on_timeout)"
 
 echo "QML worker watchdog and read-only UI contract:"
 check "SeerrService.qml defines maxItems" "present" "$(grep -q 'readonly property int maxItems: 50' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
@@ -385,6 +580,7 @@ check "SeerrService.qml removes act()/approve()/decline()" "absent" "$(grep -qE 
 check "Panel.qml removes seerr.approve/seerr.decline" "absent" "$(grep -qE 'seerr\.(approve|decline)' "$PLUGIN/Panel.qml" && echo present || echo absent)"
 check "Panel.qml offers Review in Seerr button" "present" "$(grep -q 'tooltipText: "Review in Seerr"' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "poll.py removes POST and act()" "absent" "$(grep -qE 'method="POST"|def act\(' "$PLUGIN/poll.py" && echo present || echo absent)"
+check "poll.py removes notify-send and subprocess" "absent" "$(grep -qE 'notify-send|^[[:space:]]*(import|from)[[:space:]]+subprocess\b' "$PLUGIN/poll.py" && echo present || echo absent)"
 check "Panel.qml guards openUrlExternally to https" "present" "$(grep -q 'if (/\^https:\\/\\//i\.test(modelData\.web_url))' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml bounds poster decode height" "present" "$(grep -q 'sourceSize.height: Style.space(138)' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml gates Repeater model on root.opened" "present" "$(grep -q 'model: root.opened ? seerr.requests : \[\]' "$PLUGIN/Panel.qml" && echo present || echo missing)"

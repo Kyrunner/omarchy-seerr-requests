@@ -6,7 +6,7 @@
 # eye on the owner's screen.
 #
 #   backend.sh                    poll; print state, update seen-set, no toasts
-#   backend.sh --notify           same, and notify-send anything newly pending
+#   backend.sh --notify           same, and notify via session D-Bus for newly pending items
 #
 #   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan"}
 #   {"ok":false,"error":"not configured","pending":0,"requests":[]}   and a non-zero exit

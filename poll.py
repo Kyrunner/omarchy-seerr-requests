@@ -37,7 +37,7 @@ import signal
 import socket
 import ssl
 import stat
-import subprocess
+import struct
 import sys
 import threading
 import time
@@ -83,7 +83,7 @@ MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_STATE_BYTES = 1 * 1024 * 1024
 MAX_TITLES_CACHE = 500
 
-# Bounds for strings emitted to QML and notify-send.
+# Bounds for strings emitted to QML and desktop notifications.
 MAX_TITLE_LEN = 200
 MAX_REQUESTER_LEN = 100
 MAX_SEASONS_LEN = 80
@@ -91,6 +91,9 @@ MAX_SEASONS_SCAN = 1000
 MAX_YEAR_LEN = 10
 MAX_CREATED_AT_LEN = 40
 MAX_NOTIFY_BODY_LEN = 300
+MAX_DBUS_LINE_BYTES = 4096
+MAX_DBUS_MSG_BYTES = 64 * 1024
+MAX_DBUS_SKIP_MSGS = 64
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
@@ -1078,30 +1081,367 @@ def _format_notify_body(text):
     return "".join(out)
 
 
-def _send_notification(body):
-    rem = _remaining()
-    if rem is not None and rem <= 0:
+def _dbus_session_addresses():
+    """Return candidate AF_UNIX addresses for the user's D-Bus session bus.
+
+    Only local `unix:` transports (`path`, `abstract`, `runtime=yes`) are
+    accepted — never TCP, autolaunch, or other transports that could open
+    network sockets or spawn helper processes.
+    """
+    raw = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not raw:
+        if xdg_runtime and "\x00" not in xdg_runtime:
+            return [os.path.join(xdg_runtime, "bus").encode("utf-8")]
+        return []
+
+    addrs = []
+    for entry in raw.split(";"):
+        entry = entry.strip()
+        if not entry or ":" not in entry:
+            continue
+        transport, rest = entry.split(":", 1)
+        if transport != "unix":
+            continue
+        params = {}
+        for part in rest.split(","):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            params[k.strip()] = v.strip()
+        if "path" in params:
+            decoded = urllib.parse.unquote_to_bytes(params["path"])
+            if decoded and b"\x00" not in decoded:
+                addrs.append(decoded)
+        elif "abstract" in params:
+            decoded = urllib.parse.unquote_to_bytes(params["abstract"])
+            if decoded and b"\x00" not in decoded:
+                addrs.append(b"\x00" + decoded)
+        elif params.get("runtime") == "yes":
+            if xdg_runtime and "\x00" not in xdg_runtime:
+                addrs.append(os.path.join(xdg_runtime, "bus").encode("utf-8"))
+    return addrs
+
+
+def _dbus_align(buf, alignment):
+    rem = len(buf) % alignment
+    if rem:
+        buf.extend(b"\x00" * (alignment - rem))
+
+
+def _dbus_pack_string(buf, text):
+    data = text.encode("utf-8")
+    _dbus_align(buf, 4)
+    buf.extend(struct.pack("<I", len(data)))
+    buf.extend(data)
+    buf.append(0)
+
+
+def _dbus_pack_sig(buf, sig):
+    data = sig.encode("ascii")
+    buf.append(len(data))
+    buf.extend(data)
+    buf.append(0)
+
+
+def _dbus_pack_header_field(fields, code, sig, val):
+    _dbus_align(fields, 8)
+    fields.append(code)
+    _dbus_pack_sig(fields, sig)
+    if sig in ("s", "o"):
+        _dbus_pack_string(fields, val)
+    elif sig == "g":
+        _dbus_pack_sig(fields, val)
+    elif sig == "u":
+        _dbus_align(fields, 4)
+        fields.extend(struct.pack("<I", val))
+
+
+def _dbus_build_method_call(serial, destination, path, interface, member, sig="", body=b""):
+    fields = bytearray()
+    _dbus_pack_header_field(fields, 1, "o", path)
+    _dbus_pack_header_field(fields, 2, "s", interface)
+    _dbus_pack_header_field(fields, 3, "s", member)
+    _dbus_pack_header_field(fields, 6, "s", destination)
+    if sig:
+        _dbus_pack_header_field(fields, 8, "g", sig)
+    header = bytearray(
+        struct.pack("<BBBBIII", ord("l"), 1, 0, 1, len(body), serial, len(fields))
+    )
+    header.extend(fields)
+    _dbus_align(header, 8)
+    header.extend(body)
+    return bytes(header)
+
+
+def _dbus_pack_notify_body(app_name, summary, body, urgency=1):
+    """Encode org.freedesktop.Notifications.Notify args (`susssasa{sv}i`)."""
+    buf = bytearray()
+    _dbus_pack_string(buf, app_name)      # s: app_name
+    _dbus_align(buf, 4)
+    buf.extend(struct.pack("<I", 0))      # u: replaces_id
+    _dbus_pack_string(buf, "")            # s: app_icon
+    _dbus_pack_string(buf, summary)       # s: summary
+    _dbus_pack_string(buf, body)          # s: body
+    _dbus_align(buf, 4)
+    buf.extend(struct.pack("<I", 0))      # as: actions (empty)
+    # a{sv}: hints = {"urgency": (y, urgency)}; dict entries align to 8 bytes.
+    _dbus_align(buf, 4)
+    len_pos = len(buf)
+    buf.extend(b"\x00\x00\x00\x00")
+    _dbus_align(buf, 8)
+    start = len(buf)
+    _dbus_pack_string(buf, "urgency")
+    buf.extend(b"\x01y\x00")
+    buf.append(urgency & 0xFF)
+    end = len(buf)
+    buf[len_pos : len_pos + 4] = struct.pack("<I", end - start)
+    _dbus_align(buf, 4)
+    buf.extend(struct.pack("<i", -1))     # i: expire_timeout (-1 = server default)
+    return bytes(buf)
+
+
+def _dbus_parse_reply_serial(endian, fields_bytes):
+    """Extract REPLY_SERIAL (header field 5, type `u`) from `a(yv)` bytes."""
+    pos = 0
+    n = len(fields_bytes)
+    while pos < n:
+        pos = (pos + 7) & ~7
+        if pos + 2 > n:
+            break
+        code = fields_bytes[pos]
+        sig_len = fields_bytes[pos + 1]
+        pos += 2
+        if pos + sig_len + 1 > n:
+            break
+        try:
+            sig = fields_bytes[pos : pos + sig_len].decode("ascii")
+        except UnicodeDecodeError:
+            break
+        pos += sig_len + 1
+        if sig in ("s", "o"):
+            pos = (pos + 3) & ~3
+            if pos + 4 > n:
+                break
+            slen = struct.unpack_from(endian + "I", fields_bytes, pos)[0]
+            pos += 4 + slen + 1
+            if pos > n:
+                break
+        elif sig == "g":
+            if pos + 1 > n:
+                break
+            glen = fields_bytes[pos]
+            pos += 1 + glen + 1
+            if pos > n:
+                break
+        elif sig in ("u", "i", "b", "h"):
+            pos = (pos + 3) & ~3
+            if pos + 4 > n:
+                break
+            if code == 5 and sig == "u":
+                return struct.unpack_from(endian + "I", fields_bytes, pos)[0]
+            pos += 4
+        elif sig == "y":
+            pos += 1
+        elif sig in ("n", "q"):
+            pos = (pos + 1) & ~1
+            if pos + 2 > n:
+                break
+            pos += 2
+        elif sig in ("x", "t", "d"):
+            pos = (pos + 7) & ~7
+            if pos + 8 > n:
+                break
+            pos += 8
+        else:
+            break
+    return None
+
+
+class _DbusNotifier:
+    """Direct D-Bus session-bus client for org.freedesktop.Notifications.
+
+    Sends desktop notifications directly over the user's AF_UNIX session bus
+    socket without spawning any external helper process, so requester names
+    and media details never appear in process arguments.
+    """
+
+    def __init__(self):
+        self.sock = None
+        self.serial = 0
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _op_timeout(self, call_deadline):
+        now = time.monotonic()
+        rem_call = call_deadline - now
+        rem_poll = _remaining()
+        rem = rem_call if rem_poll is None else min(rem_call, rem_poll)
+        if rem <= 0:
+            raise PollTimeout("notification timed out")
+        return rem
+
+    def _sendall(self, data, call_deadline):
+        view = memoryview(data)
+        sent = 0
+        while sent < len(view):
+            self.sock.settimeout(self._op_timeout(call_deadline))
+            n = self.sock.send(view[sent:])
+            if n <= 0:
+                raise EOFError("D-Bus socket closed")
+            sent += n
+
+    def _recv_exact(self, size, call_deadline):
+        out = bytearray()
+        while len(out) < size:
+            self.sock.settimeout(self._op_timeout(call_deadline))
+            chunk = self.sock.recv(size - len(out))
+            if not chunk:
+                raise EOFError("D-Bus socket closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    def _read_line(self, call_deadline):
+        buf = bytearray()
+        while len(buf) < MAX_DBUS_LINE_BYTES:
+            self.sock.settimeout(self._op_timeout(call_deadline))
+            b = self.sock.recv(1)
+            if not b:
+                raise EOFError("D-Bus socket closed")
+            buf.extend(b)
+            if buf.endswith(b"\r\n"):
+                return bytes(buf[:-2])
+        raise ValueError("D-Bus SASL line too long")
+
+    def _read_reply(self, expected_serial, call_deadline):
+        for _ in range(MAX_DBUS_SKIP_MSGS):
+            hdr = self._recv_exact(16, call_deadline)
+            if hdr[0] == ord("l"):
+                endian = "<"
+            elif hdr[0] == ord("B"):
+                endian = ">"
+            else:
+                raise ValueError("invalid D-Bus endianness")
+            msg_type = hdr[1]
+            version = hdr[3]
+            if version != 1:
+                raise ValueError("unsupported D-Bus version")
+            body_len, _serial, fields_len = struct.unpack(endian + "III", hdr[4:16])
+            if fields_len > MAX_DBUS_MSG_BYTES or body_len > MAX_DBUS_MSG_BYTES:
+                raise ValueError("D-Bus message too large")
+            pad = (-fields_len) % 8
+            fields_bytes = self._recv_exact(fields_len, call_deadline) if fields_len else b""
+            if pad:
+                self._recv_exact(pad, call_deadline)
+            if body_len:
+                self._recv_exact(body_len, call_deadline)
+            reply_serial = _dbus_parse_reply_serial(endian, fields_bytes)
+            if reply_serial == expected_serial:
+                return msg_type == 2
         return False
-    timeout = NOTIFY_TIMEOUT if rem is None else min(NOTIFY_TIMEOUT, rem)
-    safe_body = _format_notify_body(body)
-    try:
-        subprocess.run(
-            ["notify-send", "-a", "Seerr", "-u", "normal", "--", "Request needs approval", safe_body],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, PollTimeout):
+
+    def _check_peer_uid(self, sock):
+        if not hasattr(socket, "SO_PEERCRED"):
+            return True
+        cred = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        _pid, peer_uid, _gid = struct.unpack("iII", cred)
+        return peer_uid == os.geteuid()
+
+    def connect(self):
+        if not hasattr(socket, "AF_UNIX"):
+            return False
+        call_deadline = time.monotonic() + NOTIFY_TIMEOUT
+        uid_hex = str(os.geteuid()).encode("ascii").hex().encode("ascii")
+        for addr in _dbus_session_addresses():
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(self._op_timeout(call_deadline))
+                sock.connect(addr)
+                if not self._check_peer_uid(sock):
+                    sock.close()
+                    continue
+                self.sock = sock
+                sock = None
+                self._sendall(b"\x00AUTH EXTERNAL " + uid_hex + b"\r\n", call_deadline)
+                resp = self._read_line(call_deadline)
+                if resp.startswith(b"DATA"):
+                    self._sendall(b"DATA\r\n", call_deadline)
+                    resp = self._read_line(call_deadline)
+                if not resp.startswith(b"OK "):
+                    self.close()
+                    continue
+                self._sendall(b"BEGIN\r\n", call_deadline)
+                self.serial = 1
+                hello = _dbus_build_method_call(
+                    self.serial,
+                    "org.freedesktop.DBus",
+                    "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus",
+                    "Hello",
+                )
+                self._sendall(hello, call_deadline)
+                if self._read_reply(self.serial, call_deadline):
+                    return True
+                self.close()
+            except PollTimeout:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                self.close()
+                return False
+            except (OSError, EOFError, ValueError):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                self.close()
+                continue
         return False
-    except Exception:
-        pass  # a missing or broken notify-send must not break the poll
-    return True
+
+    def send(self, body):
+        if self.sock is None:
+            return False
+        rem = _remaining()
+        if rem is not None and rem <= 0:
+            return False
+        call_deadline = time.monotonic() + NOTIFY_TIMEOUT
+        safe_body = _format_notify_body(body)
+        try:
+            self.serial += 1
+            payload = _dbus_pack_notify_body(
+                "Seerr", "Request needs approval", safe_body, urgency=1
+            )
+            msg = _dbus_build_method_call(
+                self.serial,
+                "org.freedesktop.Notifications",
+                "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications",
+                "Notify",
+                "susssasa{sv}i",
+                payload,
+            )
+            self._sendall(msg, call_deadline)
+            return self._read_reply(self.serial, call_deadline)
+        except (OSError, EOFError, ValueError, PollTimeout):
+            self.close()
+            return False
 
 
 def notify(items):
     if not items:
+        return
+    rem = _remaining()
+    if rem is not None and rem <= 0:
         return
     # Cap per-poll notifications so a burst (or a server returning many items)
     # cannot flood the notification daemon or stall the poll worker.
@@ -1112,18 +1452,26 @@ def notify(items):
         shown = items
         extra = 0
 
-    for it in shown:
-        body = "%s requested %s" % (it["requested_by"], it["title"])
-        if it["year"]:
-            body += " (%s)" % it["year"]
-        if it["seasons"]:
-            body += " — %s" % it["seasons"]
-        if not _send_notification(body):
+    notifier = _DbusNotifier()
+    try:
+        if not notifier.connect():
             return
+        for it in shown:
+            body = "%s requested %s" % (it["requested_by"], it["title"])
+            if it["year"]:
+                body += " (%s)" % it["year"]
+            if it["seasons"]:
+                body += " — %s" % it["seasons"]
+            if not notifier.send(body):
+                return
 
-    if extra:
-        noun = "request" if extra == 1 else "requests"
-        _send_notification("%d more %s need approval" % (extra, noun))
+        if extra:
+            noun = "request" if extra == 1 else "requests"
+            notifier.send("%d more %s need approval" % (extra, noun))
+    except Exception:
+        pass  # a missing or broken notification daemon must not break the poll
+    finally:
+        notifier.close()
 
 
 def main():
