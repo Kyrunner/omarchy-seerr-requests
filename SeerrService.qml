@@ -1,4 +1,4 @@
-// Owns the poll, the parsed state, and the approve/decline calls.
+// Owns the poll and parsed state (read-only; requests are reviewed in Seerr).
 // Knows nothing about how any of it is drawn.
 import QtQuick
 import Quickshell.Io
@@ -18,7 +18,6 @@ Item {
   property bool truncated: false
   property bool stale: false          // last poll failed but we still have old data
   property string endpoint: ""        // "lan" or "public": which address answered
-  property string originId: ""        // opaque origin digest of the endpoint that answered
 
   // True only once a failure has persisted past the grace window, or when the
   // problem is a configuration one, which is never transient. Panels render
@@ -26,13 +25,6 @@ Item {
   readonly property bool faulted: readiness.faulted
                                   || svc.error === "not configured"
                                   || svc.error === "bad config"
-
-  // Which row is mid-action, and what went wrong if it did. Only one action can be
-  // in flight: they are user-initiated one at a time, and serialising them keeps a
-  // double-click from approving and declining the same request in either order.
-  property int busyId: 0
-  property int failedId: 0
-  property string actionError: ""
 
   readonly property int count: requests ? requests.length : 0
   readonly property string barSummary: {
@@ -42,14 +34,11 @@ Item {
   }
 
   // Defensive cap matching poll.py's MAX_ITEMS, plus hard outer deadline
-  // backstops above poll.py (14s poll / 12s action) and backend.sh (18s timeout).
+  // backstops above poll.py (14s poll) and backend.sh (18s timeout).
   readonly property int maxItems: 50
   readonly property int pollTimeoutMs: 20000
-  readonly property int actionTimeoutMs: 20000
   property bool pollTimedOut: false
   property bool pollHandled: false
-  property bool actionTimedOut: false
-  property bool actionHandled: false
   property bool refreshQueued: false
 
   function cleanText(val, maxLen) {
@@ -75,18 +64,8 @@ Item {
     return (val === "lan" || val === "public") ? val : ""
   }
 
-  function cleanOriginId(val) {
-    return (typeof val === "string" && /^[0-9a-f]{32}$/.test(val)) ? val : ""
-  }
-
-  function cleanRequestHash(val) {
-    return (typeof val === "string" && /^[0-9a-f]{32}$/.test(val)) ? val : ""
-  }
-
-  function sanitizeItems(rawItems, ep, orig) {
+  function sanitizeItems(rawItems) {
     var out = []
-    var safeEp = cleanEndpoint(ep)
-    var safeOrig = cleanOriginId(orig)
     for (var i = 0; i < rawItems.length; i++) {
       var it = rawItems[i]
       if (!it || typeof it !== "object") continue
@@ -100,13 +79,9 @@ Item {
         poster: cleanPoster(it.poster),
         seasons: cleanText(it.seasons, 80),
         is4k: !!it.is4k,
-        approvable: it.approvable !== false,
-        request_hash: cleanRequestHash(it.request_hash),
         requested_by: cleanText(it.requested_by, 100) || "someone",
         created_at: cleanText(it.created_at, 40),
-        web_url: cleanWebUrl(it.web_url),
-        endpoint: safeEp,
-        origin_id: safeOrig
+        web_url: cleanWebUrl(it.web_url)
       })
     }
     return out
@@ -126,23 +101,6 @@ Item {
       svc.error = "poll timed out"
       readiness.failed()
       poll.running = false
-    }
-  }
-
-  Timer {
-    id: actionWatchdog
-    interval: svc.actionTimeoutMs
-    running: false
-    repeat: false
-    onTriggered: {
-      if (!action.running && svc.busyId === 0) return
-      svc.actionTimedOut = true
-      svc.actionHandled = true
-      svc.failedId = svc.busyId
-      svc.actionError = "timed out"
-      svc.busyId = 0
-      action.running = false
-      svc.refresh()   // the POST may have succeeded before the reply stalled
     }
   }
 
@@ -196,11 +154,9 @@ Item {
             var bounded = overLimit ? items.slice(0, svc.maxItems) : items
             var parsedPending = Number(d.pending)
             var ep = svc.cleanEndpoint(d.endpoint)
-            var orig = svc.cleanOriginId(d.origin_id)
             svc.pending = (isFinite(parsedPending) && parsedPending >= 0) ? Math.floor(parsedPending) : 0
             svc.endpoint = ep
-            svc.originId = orig
-            svc.requests = svc.sanitizeItems(bounded, ep, orig)
+            svc.requests = svc.sanitizeItems(bounded)
             svc.truncated = !!d.truncated || overLimit
             svc.stale = false
             readiness.succeeded()
@@ -216,56 +172,6 @@ Item {
     }
   }
 
-  Process {
-    id: action
-    running: false
-    onRunningChanged: {
-      if (!running) actionWatchdog.stop()
-    }
-    onExited: function(exitCode, exitStatus) {
-      actionWatchdog.stop()
-      var code = exitCode
-      Qt.callLater(function() {
-        if (action.running || svc.actionHandled || svc.actionTimedOut) return
-        if (svc.busyId === 0) return
-        svc.actionHandled = true
-        svc.failedId = svc.busyId
-        svc.actionError = (code === 124 || code === 137) ? "timed out" : "failed"
-        svc.busyId = 0
-        svc.refresh()
-      })
-    }
-    stdout: StdioCollector {
-      onStreamFinished: {
-        actionWatchdog.stop()
-        if (svc.actionTimedOut) {
-          svc.actionTimedOut = false
-          svc.actionHandled = true
-          return
-        }
-        svc.actionHandled = true
-        var raw = this.text ? this.text.trim() : ""
-        var parsed = null
-        try { parsed = raw ? JSON.parse(raw) : null } catch (e) { parsed = null }
-        var okAction = !!(parsed && parsed.ok)
-
-        if (okAction) {
-          svc.failedId = 0
-          svc.actionError = ""
-        } else {
-          // Surface it on the row and leave the row in place. A silent failure that
-          // looks like success leaves the requester waiting on a queue you believe
-          // you cleared -- the one outcome worth being slow to avoid.
-          svc.failedId = svc.busyId
-          var msg = (parsed && parsed.error) ? String(parsed.error) : "failed"
-          svc.actionError = svc.cleanText(msg, 120) || "failed"
-        }
-        svc.busyId = 0
-        svc.refresh()   // the server is the authority on what is still pending
-      }
-    }
-  }
-
   function refresh() {
     if (poll.running) {
       svc.refreshQueued = true
@@ -277,39 +183,6 @@ Item {
     pollWatchdog.restart()
     poll.running = true
   }
-
-  function act(verb, id, targetEndpoint, targetOrigin, targetRequestHash) {
-    if (action.running || busyId !== 0) return
-    if (verb !== "approve" && verb !== "decline") return
-    var numId = Number(id)
-    if (!isFinite(numId) || Math.floor(numId) !== numId || numId <= 0) return
-    var ep = cleanEndpoint(targetEndpoint !== undefined ? targetEndpoint : svc.endpoint)
-    var orig = cleanOriginId(targetOrigin !== undefined ? targetOrigin : svc.originId)
-    if (!ep || !orig) {
-      failedId = numId
-      actionError = "missing endpoint origin"
-      svc.refresh()
-      return
-    }
-    var reqHash = cleanRequestHash(targetRequestHash)
-    if (!reqHash) {
-      failedId = numId
-      actionError = "missing request fingerprint"
-      svc.refresh()
-      return
-    }
-    busyId = numId
-    failedId = 0
-    actionError = ""
-    actionTimedOut = false
-    actionHandled = false
-    action.command = ["bash", pluginDir + "/backend.sh", verb, String(numId), ep, orig, reqHash]
-    actionWatchdog.restart()
-    action.running = true
-  }
-
-  function approve(id, targetEndpoint, targetOrigin, targetRequestHash) { act("approve", id, targetEndpoint, targetOrigin, targetRequestHash) }
-  function decline(id, targetEndpoint, targetOrigin, targetRequestHash) { act("decline", id, targetEndpoint, targetOrigin, targetRequestHash) }
 
   Readiness {
     id: readiness

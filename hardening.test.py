@@ -78,12 +78,10 @@ class HardeningTests(unittest.TestCase):
             "WEB_BASE": poll.WEB_BASE,
             "NOTIFY": poll.NOTIFY,
             "POLL_DEADLINE_SEC": poll.POLL_DEADLINE_SEC,
-            "ACTION_DEADLINE_SEC": poll.ACTION_DEADLINE_SEC,
             "LAN_TIMEOUT": poll.LAN_TIMEOUT,
             "PUBLIC_TIMEOUT": poll.PUBLIC_TIMEOUT,
             "_chosen": poll._chosen,
             "_LAST_ENDPOINT": poll._LAST_ENDPOINT,
-            "_LAST_ORIGIN_ID": poll._LAST_ORIGIN_ID,
             "argv": list(sys.argv),
         }
         self._set_state_dir(os.path.join(self.state_home, "omarchy-seerr"))
@@ -92,7 +90,6 @@ class HardeningTests(unittest.TestCase):
         poll.NOTIFY = False
         poll._chosen = None
         poll._LAST_ENDPOINT = None
-        poll._LAST_ORIGIN_ID = None
         poll._start_deadline(None)
 
     def tearDown(self):
@@ -118,23 +115,6 @@ class HardeningTests(unittest.TestCase):
             os.chmod(cur, 0o700)
         return cur
 
-    def _run_act(self, verb, req_id, endpoint=None, origin_id=None, request_hash=None):
-        buf = io.StringIO()
-        code = 0
-        try:
-            with contextlib.redirect_stdout(buf):
-                poll.act(
-                    verb,
-                    req_id,
-                    endpoint=endpoint,
-                    origin_id=origin_id,
-                    request_hash=request_hash,
-                )
-        except SystemExit as e:
-            code = e.code
-        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
-        return code, json.loads(buf.getvalue())
-
     def _run_main(self, argv=None):
         sys.argv = ["poll.py"] + (argv or [])
         buf = io.StringIO()
@@ -149,7 +129,7 @@ class HardeningTests(unittest.TestCase):
 
     # ---- 1. Whole-request & whole-worker outer deadlines ---------------------
 
-    def test_action_slow_headers_deadline(self):
+    def test_poll_slow_headers_deadline(self):
         def slow_headers(conn, stop):
             try:
                 conn.settimeout(1.0)
@@ -163,7 +143,7 @@ class HardeningTests(unittest.TestCase):
                         return
                     conn.sendall(("X-Pad-%d: aaaa\r\n" % i).encode("ascii"))
                     time.sleep(0.08)
-                conn.sendall(b"Content-Length: 8\r\n\r\n{\"id\":7}")
+                conn.sendall(b'Content-Length: 13\r\n\r\n{"pending":0}')
             except OSError:
                 pass
             finally:
@@ -173,22 +153,20 @@ class HardeningTests(unittest.TestCase):
         try:
             poll.URL = "http://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
-            poll.ACTION_DEADLINE_SEC = 0.5
+            poll.POLL_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act(
-                "approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL), request_hash="1" * 32
-            )
+            code, res = self._run_main()
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
             self.assertFalse(res["ok"])
-            self.assertEqual(res["error"], "timed out")
+            self.assertEqual(res["error"], "poll timed out")
             self.assertLess(elapsed, 1.5)
         finally:
             stop.set()
             srv.close()
 
-    def test_action_slow_body_deadline(self):
+    def test_poll_slow_body_deadline(self):
         def slow_body(conn, stop):
             try:
                 conn.settimeout(1.0)
@@ -196,7 +174,7 @@ class HardeningTests(unittest.TestCase):
                     conn.recv(4096)
                 except OSError:
                     pass
-                body = b'{"id":7,"status":2,"pad":"' + b"x" * 200 + b'"}'
+                body = b'{"pending":0,"pad":"' + b"x" * 200 + b'"}'
                 header = (
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                     "Content-Length: %d\r\n\r\n" % len(body)
@@ -216,22 +194,20 @@ class HardeningTests(unittest.TestCase):
         try:
             poll.URL = "http://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
-            poll.ACTION_DEADLINE_SEC = 0.5
+            poll.POLL_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act(
-                "approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL), request_hash="1" * 32
-            )
+            code, res = self._run_main()
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
             self.assertFalse(res["ok"])
-            self.assertEqual(res["error"], "timed out")
+            self.assertEqual(res["error"], "poll timed out")
             self.assertLess(elapsed, 1.5)
         finally:
             stop.set()
             srv.close()
 
-    def test_action_and_poll_blocked_dns_deadline(self):
+    def test_poll_blocked_dns_deadline(self):
         orig = socket.getaddrinfo
 
         def hung_dns(host, port, *args, **kwargs):
@@ -242,18 +218,8 @@ class HardeningTests(unittest.TestCase):
         try:
             poll.URL = "https://slow-dns.invalid:8443"
             poll.WEB_BASE = poll.URL
-            poll.ACTION_DEADLINE_SEC = 0.45
             poll.POLL_DEADLINE_SEC = 0.45
             poll.LAN_TIMEOUT = 5.0
-
-            t0 = time.monotonic()
-            code_act, res_act = self._run_act(
-                "decline", "11", endpoint="lan", origin_id=poll._origin_id(poll.URL), request_hash="1" * 32
-            )
-            elapsed_act = time.monotonic() - t0
-            self.assertEqual(code_act, 1)
-            self.assertEqual(res_act["error"], "timed out")
-            self.assertLess(elapsed_act, 1.4)
 
             poll._chosen = None
             t0 = time.monotonic()
@@ -277,15 +243,13 @@ class HardeningTests(unittest.TestCase):
         try:
             poll.URL = "https://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
-            poll.ACTION_DEADLINE_SEC = 0.45
+            poll.POLL_DEADLINE_SEC = 0.45
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act(
-                "approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL), request_hash="1" * 32
-            )
+            code, res = self._run_main()
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
-            self.assertEqual(res["error"], "timed out")
+            self.assertEqual(res["error"], "poll timed out")
             self.assertLess(elapsed, 1.4)
         finally:
             stop.set()
@@ -338,15 +302,13 @@ class HardeningTests(unittest.TestCase):
             poll._chosen = None
             poll.URL = "https://127.0.0.1:%d" % port2
             poll.WEB_BASE = poll.URL
-            poll.ACTION_DEADLINE_SEC = 0.5
+            poll.POLL_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act(
-                "approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL), request_hash="1" * 32
-            )
+            code, res = self._run_main()
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
-            self.assertEqual(res["error"], "timed out")
+            self.assertEqual(res["error"], "poll timed out")
             self.assertLess(elapsed, 1.5)
         finally:
             if old_ssl_cert is None:
@@ -374,14 +336,7 @@ class HardeningTests(unittest.TestCase):
             env["XDG_STATE_HOME"] = self.state_home
             env["PATH"] = fake_bin + ":" + env.get("PATH", "")
             proc = subprocess.run(
-                [
-                    os.path.join(PLUGIN_DIR, "backend.sh"),
-                    "approve",
-                    "7",
-                    "lan",
-                    poll._origin_id("http://127.0.0.1:1"),
-                    "1" * 32,
-                ],
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -408,14 +363,7 @@ class HardeningTests(unittest.TestCase):
             env["OMARCHY_SEERR_CONFIG"] = cfg2
             env["XDG_STATE_HOME"] = self.state_home
             proc = subprocess.Popen(
-                [
-                    os.path.join(PLUGIN_DIR, "backend.sh"),
-                    "approve",
-                    "7",
-                    "lan",
-                    poll._origin_id("http://127.0.0.1:%d" % port),
-                    "1" * 32,
-                ],
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -455,9 +403,9 @@ class HardeningTests(unittest.TestCase):
         calls = []
         orig_call = poll._call
 
-        def spy_call(which, base, path, method, timeout):
+        def spy_call(which, base, path, timeout):
             calls.append(which)
-            return orig_call(which, base, path, method, timeout)
+            return orig_call(which, base, path, timeout)
 
         poll._call = spy_call
         try:
@@ -514,7 +462,23 @@ class HardeningTests(unittest.TestCase):
 
         # _sticky_public_valid validation
         now = 10000.0
+        pub_orig = poll._origin_id("https://public.example:443")
+        other_orig = poll._origin_id("https://other.example:443")
         self.assertTrue(poll._sticky_public_valid({"which": "public", "since": now - 10}, now))
+        self.assertTrue(
+            poll._sticky_public_valid(
+                {"which": "public", "since": now - 10, "origin_id": pub_orig},
+                now,
+                expected_origin_id=pub_orig,
+            )
+        )
+        self.assertFalse(
+            poll._sticky_public_valid(
+                {"which": "public", "since": now - 10, "origin_id": other_orig},
+                now,
+                expected_origin_id=pub_orig,
+            )
+        )
         self.assertFalse(poll._sticky_public_valid({"which": "public", "since": now + 10}, now))
         self.assertFalse(poll._sticky_public_valid({"which": "public", "since": float("nan")}, now))
         self.assertFalse(poll._sticky_public_valid({"which": "public", "since": float("inf")}, now))
@@ -522,367 +486,102 @@ class HardeningTests(unittest.TestCase):
         self.assertFalse(poll._sticky_public_valid(["public"], now))
         self.assertFalse(poll._sticky_public_valid({"which": "public", "since": now - 700}, now))
 
-    # ---- 3. act() response validation & /count /request strictness -----------
+    # ---- 3. Read-only surface & /count /request strictness -----------------
 
-    def test_act_response_and_unicode_id_validation(self):
-        reply_spec = {"status": 200, "raw": b"{}"}
-        hit_count = [0]
-        req7 = {
+    def test_read_only_surface_and_season_formatting(self):
+        # Write-action entrypoints must not exist anywhere in poll.py.
+        self.assertFalse(hasattr(poll, "act"))
+        self.assertFalse(hasattr(poll, "request_fingerprint"))
+        self.assertFalse(hasattr(poll, "_approval_block_reason"))
+        with open(os.path.join(PLUGIN_DIR, "poll.py"), encoding="utf-8") as f:
+            poll_src = f.read()
+        for forbidden in ('method="POST"', '"PUT"', '"DELETE"', "/approve", "/decline"):
+            self.assertNotIn(forbidden, poll_src)
+
+        base_movie = {
             "id": 7,
             "status": 1,
             "type": "movie",
             "is4k": False,
-            "media": {"tmdbId": 100, "mediaType": "movie"},
-            "requestedBy": {"id": 1, "displayName": "user"},
+            "media": {"tmdbId": 555, "mediaType": "movie"},
+            "requestedBy": {"id": 2, "displayName": "requester"},
             "seasons": [],
-            "updatedAt": "2026-08-09T13:38:48.000Z",
+            "createdAt": "2026-08-09T13:38:48.000Z",
         }
-        req7_hash = poll.request_fingerprint(req7)
+        base_tv = {
+            "id": 8,
+            "status": 1,
+            "type": "tv",
+            "is4k": True,
+            "media": {"tmdbId": 556, "mediaType": "tv"},
+            "requestedBy": {"id": 2, "displayName": "requester"},
+            "seasons": [{"seasonNumber": 1}],
+            "createdAt": "2026-08-09T13:38:48.000Z",
+        }
+        fallback_item = {
+            "id": 9,
+            "status": 1,
+            "type": "movie",
+            "is4k": False,
+            "media": {},
+            "requestedBy": {"id": 2, "displayName": "requester"},
+            "createdAt": "2026-08-09T13:38:48.000Z",
+        }
+        state = {"results": [base_movie]}
+        gets = []
+        posts = []
 
-        class ActHandler(http.server.BaseHTTPRequestHandler):
+        class ReadOnlyHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path == "/api/v1/request/7":
-                    _send_json(self, 200, req7)
+                gets.append(self.path)
+                if self.path == "/api/v1/request/count":
+                    _send_json(self, 200, {"pending": len(state["results"])})
+                elif self.path.startswith("/api/v1/request?"):
+                    _send_json(self, 200, {"results": state["results"]})
+                elif self.path == "/api/v1/movie/555":
+                    _send_json(self, 200, {"title": "Sample Film", "releaseDate": "2024-01-01"})
+                elif self.path == "/api/v1/tv/556":
+                    _send_json(self, 200, {"name": "Sample Series", "firstAirDate": "2024-01-01"})
                 else:
                     self.send_response(404)
                     self.end_headers()
 
             def do_POST(self):
-                hit_count[0] += 1
-                body = reply_spec["raw"]
-                self.send_response(reply_spec["status"])
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                posts.append(self.path)
+                _send_json(self, 405, {"error": "POST disabled"})
 
             def log_message(self, *args):
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ActHandler)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ReadOnlyHandler)
         port = srv.server_address[1]
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
-            poll.URL = "http://127.0.0.1:%d" % port
-            poll.WEB_BASE = poll.URL
-
-            lan_orig = poll._origin_id(poll.URL)
-
-            # Non-ASCII digits, zero, negative, empty must be rejected pre-network.
-            for bad_id in ("", "0", "-5", "abc", "\u0661\u0662", "\u00b2", "7/extra"):
-                code, res = self._run_act(
-                    "approve", bad_id, endpoint="lan", origin_id=lan_orig, request_hash=req7_hash
-                )
-                self.assertEqual(code, 1, bad_id)
-                self.assertEqual(res["error"], "bad request id", bad_id)
-            self.assertEqual(hit_count[0], 0)
-
-            bad_bodies = [
-                (b"{}", "invalid response"),
-                (b"", "invalid response"),
-                (b"not-json", "invalid response"),
-                (b"\xff\xfe", "invalid response"),
-                (b"[]", "invalid response"),
-                (json.dumps({"ok": True}).encode(), "invalid response"),
-                (json.dumps({"message": "done"}).encode(), "invalid response"),
-                (json.dumps({"id": 7}).encode(), "invalid response"),
-                (json.dumps({"status": 2}).encode(), "invalid response"),
-                (json.dumps({"error": "already handled"}).encode(), "already handled"),
-                (json.dumps({"id": 7, "status": 1}).encode(), "invalid response"),
-                (json.dumps({"id": 7, "status": 3}).encode(), "invalid response"),
-                (json.dumps({"id": 99, "status": 2}).encode(), "invalid response"),
-                (json.dumps({"id": True, "status": 2}).encode(), "invalid response"),
-                (json.dumps({"id": 7, "status": True}).encode(), "invalid response"),
-                (json.dumps({"id": "7", "status": 2}).encode(), "invalid response"),
-                (json.dumps({"id": 7, "status": "2"}).encode(), "invalid response"),
-            ]
-            for raw, want_err in bad_bodies:
-                reply_spec["raw"] = raw
-                poll._chosen = None
-                code, res = self._run_act(
-                    "approve", "7", endpoint="lan", origin_id=lan_orig, request_hash=req7_hash
-                )
-                self.assertEqual(code, 1, raw)
-                self.assertFalse(res["ok"], raw)
-                self.assertEqual(res["error"], want_err, raw)
-
-            # Decline must also require both matching id and status 3.
-            for raw in (
-                json.dumps({"ok": True}).encode(),
-                json.dumps({"id": 7}).encode(),
-                json.dumps({"status": 3}).encode(),
-                json.dumps({"id": 7, "status": 1}).encode(),
-                json.dumps({"id": 7, "status": 2}).encode(),
-            ):
-                reply_spec["raw"] = raw
-                poll._chosen = None
-                code, res = self._run_act(
-                    "decline", "7", endpoint="lan", origin_id=lan_orig, request_hash=req7_hash
-                )
-                self.assertEqual(code, 1, raw)
-                self.assertFalse(res["ok"], raw)
-                self.assertEqual(res["error"], "invalid response", raw)
-
-            # Valid approve (status 2) and decline (status 3)
-            reply_spec["raw"] = json.dumps({"id": 7, "status": 2}).encode()
-            code, res = self._run_act(
-                "approve", "7", endpoint="lan", origin_id=lan_orig, request_hash=req7_hash
-            )
-            self.assertEqual(code, 0)
-            self.assertEqual(res, {"ok": True, "id": 7, "action": "approve"})
-
-            reply_spec["raw"] = json.dumps({"id": 7, "status": 3}).encode()
-            code, res = self._run_act(
-                "decline", "7", endpoint="lan", origin_id=lan_orig, request_hash=req7_hash
-            )
-            self.assertEqual(code, 0)
-            self.assertEqual(res, {"ok": True, "id": 7, "action": "decline"})
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    def test_action_pinned_origin_and_no_post_failover(self):
-        cert = os.path.join(self.tmp.name, "pub_cert.pem")
-        key = os.path.join(self.tmp.name, "pub_key.pem")
-        subprocess.run(
-            [
-                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-days", "1", "-subj", "/CN=127.0.0.1",
-                "-addext", "subjectAltName=IP:127.0.0.1",
-                "-keyout", key, "-out", cert,
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-
-        lan_mode = {"mode": "drop"}
-        pub_mode = {"mode": "ok"}
-        lan_posts = []
-        pub_posts = []
-        req7 = {
-            "id": 7,
-            "status": 1,
-            "type": "movie",
-            "is4k": False,
-            "media": {"tmdbId": 100, "mediaType": "movie"},
-            "requestedBy": {"id": 1, "displayName": "user"},
-            "seasons": [],
-            "updatedAt": "2026-08-09T13:38:48.000Z",
-        }
-        req7_hash = poll.request_fingerprint(req7)
-
-        class LanHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path == "/api/v1/request/7":
-                    _send_json(self, 200, req7)
-                else:
-                    _send_json(self, 200, {"pending": 0})
-
-            def do_POST(self):
-                lan_posts.append(self.path)
-                m = lan_mode["mode"]
-                if m == "drop":
-                    self.connection.close()
-                elif m == "500":
-                    _send_json(self, 500, {"error": "boom"})
-                elif m == "timeout":
-                    time.sleep(1.5)
-                else:
-                    _send_json(self, 200, {"id": 7, "status": 2})
-
-            def log_message(self, *args):
-                pass
-
-        class PubHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path == "/api/v1/request/count":
-                    _send_json(self, 200, {"pending": 1})
-                elif self.path.startswith("/api/v1/request?"):
-                    _send_json(self, 200, {"results": [req7]})
-                elif self.path == "/api/v1/movie/100":
-                    _send_json(self, 200, {"title": "Item 100", "releaseDate": "2026-01-01"})
-                elif self.path == "/api/v1/request/7":
-                    _send_json(self, 200, req7)
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_POST(self):
-                pub_posts.append(self.path)
-                m = pub_mode["mode"]
-                if m == "drop":
-                    self.connection.close()
-                elif m == "500":
-                    _send_json(self, 500, {"error": "boom"})
-                else:
-                    status = 3 if self.path.endswith("/decline") else 2
-                    _send_json(self, 200, {"id": 7, "status": status})
-
-            def log_message(self, *args):
-                pass
-
-        lan_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LanHandler)
-        lan_port = lan_srv.server_address[1]
-        threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
-
-        pub_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PubHandler)
-        pub_port = pub_srv.server_address[1]
-        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        sctx.load_cert_chain(cert, key)
-        pub_srv.socket = sctx.wrap_socket(pub_srv.socket, server_side=True)
-        threading.Thread(target=pub_srv.serve_forever, daemon=True).start()
-
-        old_ssl_cert = os.environ.get("SSL_CERT_FILE")
-        os.environ["SSL_CERT_FILE"] = cert
-        try:
-            poll.URL = "http://127.0.0.1:%d" % lan_port
-            poll.PUBLIC_URL = "https://127.0.0.1:%d" % pub_port
-            poll.WEB_BASE = poll.PUBLIC_URL
-            lan_orig = poll._origin_id(poll.URL)
-            pub_orig = poll._origin_id(poll.PUBLIC_URL)
-            self.assertNotEqual(lan_orig, pub_orig)
-            self.assertRegex(lan_orig, r"^[0-9a-f]{32}$")
-            self.assertRegex(pub_orig, r"^[0-9a-f]{32}$")
-
-            # 1. Uncertain LAN failures (connection drop, HTTP 500, timeout) must NEVER
-            # retry the POST on PUBLIC_URL.
-            for fail_mode in ("drop", "500", "timeout"):
-                lan_mode["mode"] = fail_mode
-                poll.ACTION_DEADLINE_SEC = 0.45 if fail_mode == "timeout" else 5.0
-                poll.LAN_TIMEOUT = 0.45 if fail_mode == "timeout" else 2.5
-                lan_posts.clear()
-                pub_posts.clear()
-                poll._chosen = None
-                code, res = self._run_act(
-                    "approve", "7", endpoint="lan", origin_id=lan_orig, request_hash=req7_hash
-                )
-                self.assertEqual(code, 1, fail_mode)
-                self.assertFalse(res["ok"], fail_mode)
-                self.assertEqual(len(lan_posts), 1, fail_mode)
-                self.assertEqual(pub_posts, [], "POST must not fail over to public on %s" % fail_mode)
-
-            # 2. Uncertain PUBLIC failures must NEVER fail over to LAN.
-            poll.ACTION_DEADLINE_SEC = 5.0
-            poll.LAN_TIMEOUT = 2.5
-            lan_mode["mode"] = "ok"
-            poll.save_json(
-                poll.ENDPOINT_FILE,
-                {"which": "public", "since": time.time(), "origin_id": pub_orig},
-            )
-            for fail_mode in ("drop", "500"):
-                pub_mode["mode"] = fail_mode
-                lan_posts.clear()
-                pub_posts.clear()
-                poll._chosen = None
-                code, res = self._run_act(
-                    "approve", "7", endpoint="public", origin_id=pub_orig, request_hash=req7_hash
-                )
-                self.assertEqual(code, 1, fail_mode)
-                self.assertFalse(res["ok"], fail_mode)
-                self.assertEqual(len(pub_posts), 1, fail_mode)
-                self.assertEqual(lan_posts, [], "POST must not fail over to lan on %s" % fail_mode)
-
-            # 3. Bare request IDs, endpoint-only calls, and direct unpinned POSTs
-            # must be refused pre-network (never reading endpoint.json or _chosen).
-            pub_mode["mode"] = "ok"
-            lan_posts.clear()
-            pub_posts.clear()
-            poll._chosen = ("lan", poll.URL, poll.LAN_TIMEOUT)
-            for verb in ("approve", "decline"):
-                for ep_arg, orig_arg, hash_arg, want_err in (
-                    (None, None, None, "missing endpoint origin"),
-                    ("lan", None, None, "missing endpoint origin"),
-                    ("public", None, None, "missing endpoint origin"),
-                    ("lan", lan_orig, None, "missing request fingerprint"),
-                    ("public", pub_orig, "bad-hash", "invalid request fingerprint"),
-                ):
-                    code, res = self._run_act(
-                        verb, "7", endpoint=ep_arg, origin_id=orig_arg, request_hash=hash_arg
-                    )
-                    self.assertEqual(code, 1, (verb, ep_arg, orig_arg, hash_arg))
-                    self.assertEqual(res["error"], want_err, (verb, ep_arg, orig_arg, hash_arg))
-            for argv, want_err in (
-                (["approve", "7"], "missing endpoint origin"),
-                (["decline", "7"], "missing endpoint origin"),
-                (["approve", "7", "lan"], "missing endpoint origin"),
-                (["approve", "7", "lan", lan_orig], "missing request fingerprint"),
-            ):
-                code, res = self._run_main(argv)
-                self.assertEqual(code, 1, argv)
-                self.assertEqual(res["error"], want_err, argv)
-            for ep_arg, orig_arg in ((None, None), ("lan", None), ("public", None)):
-                with self.assertRaises(poll.EndpointRefused) as ctx:
-                    poll.api("/api/v1/request/7/approve", method="POST", endpoint=ep_arg, origin_id=orig_arg)
-                self.assertEqual(str(ctx.exception), "missing endpoint origin")
-            self.assertEqual(lan_posts, [])
-            self.assertEqual(pub_posts, [])
-
-            # 4. Pinned public action targets public even after sticky_public expires.
-            poll.save_json(poll.ENDPOINT_FILE, {})
-            lan_posts.clear()
-            pub_posts.clear()
-            poll._chosen = None
-            code, res = self._run_act(
-                "decline", "7", endpoint="public", origin_id=pub_orig, request_hash=req7_hash
-            )
-            self.assertEqual(code, 0)
-            self.assertEqual(res, {"ok": True, "id": 7, "action": "decline"})
-            self.assertEqual(lan_posts, [])
-            self.assertEqual(pub_posts, ["/api/v1/request/7/decline"])
-
-            # 5. Origin mismatch or invalid endpoint/origin fails pre-network.
-            lan_posts.clear()
-            pub_posts.clear()
-            for ep_arg, orig_arg, want_err in (
-                ("lan", pub_orig, "endpoint changed"),
-                ("public", lan_orig, "endpoint changed"),
-                ("bogus", lan_orig, "invalid endpoint"),
-                (None, lan_orig, "invalid endpoint"),
-                ("lan", "not-a-hex-digest", "invalid origin"),
-            ):
-                poll._chosen = None
-                code, res = self._run_act(
-                    "approve", "7", endpoint=ep_arg, origin_id=orig_arg, request_hash=req7_hash
-                )
-                self.assertEqual(code, 1, (ep_arg, orig_arg))
-                self.assertEqual(res["error"], want_err, (ep_arg, orig_arg))
-            self.assertEqual(lan_posts, [])
-            self.assertEqual(pub_posts, [])
-
-            # 6. Stale origin_id in endpoint.json invalidates sticky_public.
-            now = 10000.0
-            self.assertTrue(
-                poll._sticky_public_valid(
-                    {"which": "public", "since": now - 5, "origin_id": pub_orig},
-                    now=now,
-                    expected_origin_id=pub_orig,
-                )
-            )
-            self.assertFalse(
-                poll._sticky_public_valid(
-                    {"which": "public", "since": now - 5, "origin_id": lan_orig},
-                    now=now,
-                    expected_origin_id=pub_orig,
-                )
-            )
-
-            # 7. End-to-end poll emits endpoint + origin_id, accepted by backend.sh action,
-            # while bare CLI approval and post-reconfig approval are both refused pre-network.
-            cfg = os.path.join(self.tmp.name, "e2e_pin.json")
+            cfg = os.path.join(self.tmp.name, "ro_cfg.json")
             with open(cfg, "w") as f:
-                json.dump(
-                    {
-                        "url": "http://127.0.0.1:1",
-                        "public_url": poll.PUBLIC_URL,
-                        "api_key": "test-api-key",
-                    },
-                    f,
-                )
-            env = os.environ.copy()
-            env["OMARCHY_SEERR_CONFIG"] = cfg
-            env["XDG_STATE_HOME"] = self.state_home
-            env["SSL_CERT_FILE"] = cert
+                json.dump({"url": "http://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
+            env = dict(os.environ, OMARCHY_SEERR_CONFIG=cfg, XDG_STATE_HOME=self.state_home)
+
+            # Both backend.sh and poll.py refuse write/unknown subcommands pre-network.
+            for cmd in (
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "approve", "7"],
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "decline", "7"],
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "approve", "7", "lan", "a" * 32, "b" * 32],
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "bogus"],
+                [sys.executable, "-B", os.path.join(PLUGIN_DIR, "poll.py"), "approve", "7"],
+                [sys.executable, "-B", os.path.join(PLUGIN_DIR, "poll.py"), "decline", "7"],
+            ):
+                py_env = dict(env, SEERR_URL="http://127.0.0.1:%d" % port, SEERR_API_KEY="test-key")
+                p = subprocess.run(cmd, env=py_env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(p.returncode, 1, cmd)
+                res = json.loads(p.stdout)
+                self.assertFalse(res["ok"], cmd)
+                self.assertEqual(res["error"], "unknown command", (cmd, res))
+            self.assertEqual(gets, [])
+            self.assertEqual(posts, [])
+
+            # End-to-end poll emits valid web_url values without approvable/request_hash/origin_id.
+            state["results"] = [base_movie, base_tv, fallback_item]
             p_poll = subprocess.run(
                 [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
                 env=env,
@@ -891,80 +590,42 @@ class HardeningTests(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(p_poll.returncode, 0, p_poll.stderr)
-            poll_json = json.loads(p_poll.stdout)
-            self.assertEqual(poll_json["endpoint"], "public")
-            self.assertEqual(poll_json["origin_id"], pub_orig)
+            polled = json.loads(p_poll.stdout)
+            self.assertTrue(polled["ok"])
+            self.assertEqual(polled["endpoint"], "lan")
+            self.assertNotIn("origin_id", polled)
+            self.assertEqual(len(polled["requests"]), 3)
+            self.assertEqual(polled["requests"][0]["web_url"], "http://127.0.0.1:%d/movie/555" % port)
+            self.assertEqual(polled["requests"][1]["web_url"], "http://127.0.0.1:%d/tv/556" % port)
+            self.assertEqual(polled["requests"][2]["web_url"], "http://127.0.0.1:%d/requests" % port)
+            for row in polled["requests"]:
+                self.assertNotIn("approvable", row)
+                self.assertNotIn("request_hash", row)
 
-            # Bare CLI command refused pre-network even with sticky endpoint.json present
-            pub_posts.clear()
-            p_bare = subprocess.run(
-                [os.path.join(PLUGIN_DIR, "backend.sh"), "approve", "7"],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(p_bare.returncode, 1)
-            self.assertEqual(json.loads(p_bare.stdout)["error"], "missing endpoint origin")
-            self.assertEqual(pub_posts, [])
-
-            p_act = subprocess.run(
-                [
-                    os.path.join(PLUGIN_DIR, "backend.sh"),
-                    "approve",
-                    "7",
-                    poll_json["endpoint"],
-                    poll_json["origin_id"],
-                    poll_json["requests"][0]["request_hash"],
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(p_act.returncode, 0, p_act.stdout + p_act.stderr)
-            self.assertEqual(json.loads(p_act.stdout), {"ok": True, "id": 7, "action": "approve"})
-
-            # If config is repointed at another Seerr instance after polling, the previously
-            # polled endpoint/origin_id is refused pre-network without modifying the new server.
-            with open(cfg, "w") as f:
-                json.dump(
-                    {
-                        "url": "http://127.0.0.1:%d" % lan_port,
-                        "public_url": "https://127.0.0.1:44443",
-                        "api_key": "test-api-key",
-                    },
-                    f,
-                )
-            lan_posts.clear()
-            pub_posts.clear()
-            p_changed = subprocess.run(
-                [
-                    os.path.join(PLUGIN_DIR, "backend.sh"),
-                    "approve",
-                    "7",
-                    poll_json["endpoint"],
-                    poll_json["origin_id"],
-                    poll_json["requests"][0]["request_hash"],
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(p_changed.returncode, 1)
-            self.assertEqual(json.loads(p_changed.stdout)["error"], "endpoint changed")
-            self.assertEqual(lan_posts, [])
-            self.assertEqual(pub_posts, [])
+            # Season formatting stays accurate and length-bounded.
+            poll.URL = "http://127.0.0.1:%d" % port
+            poll.WEB_BASE = poll.URL
+            for label, seasons_list, want_label in (
+                ("single season", [{"seasonNumber": 1}], "S1"),
+                ("two seasons", [{"seasonNumber": 1}, {"seasonNumber": 2}], "S1, S2"),
+                ("60 contiguous seasons", [{"seasonNumber": n} for n in range(1, 61)], "S1-S60"),
+                ("30 non-contiguous seasons", [{"seasonNumber": n * 2 + 1} for n in range(30)], None),
+                ("malformed season", [{"seasonNumber": "bad"}], ""),
+            ):
+                state["results"] = [dict(base_tv, seasons=seasons_list)]
+                poll._chosen = None
+                code, poll_tv = self._run_main()
+                self.assertEqual(code, 0, label)
+                row_tv = poll_tv["requests"][0]
+                if want_label is not None:
+                    self.assertEqual(row_tv["seasons"], want_label, label)
+                else:
+                    self.assertLessEqual(len(row_tv["seasons"]), poll.MAX_SEASONS_LEN)
+                    self.assertTrue(row_tv["seasons"].endswith("…"))
+            self.assertEqual(posts, [])
         finally:
-            if old_ssl_cert is None:
-                os.environ.pop("SSL_CERT_FILE", None)
-            else:
-                os.environ["SSL_CERT_FILE"] = old_ssl_cert
-            lan_srv.shutdown()
-            lan_srv.server_close()
-            pub_srv.shutdown()
-            pub_srv.server_close()
+            srv.shutdown()
+            srv.server_close()
 
     def test_invalid_count_or_request_never_masquerades_as_empty(self):
         mode = {"count": b"{}", "req": b"{}"}
@@ -1191,10 +852,12 @@ class HardeningTests(unittest.TestCase):
             self.assertLessEqual(len(item1["created_at"]), 40)
             self.assertEqual(item1["poster"], "")
             self.assertEqual(item1["web_url"], "")
-            self.assertIs(item1["approvable"], False)
-            # Cached item2 (movie without seasons) is approvable; evil poster stripped!
+            self.assertNotIn("approvable", item1)
+            self.assertNotIn("request_hash", item1)
+            # Evil cached poster is stripped.
             self.assertEqual(item2["poster"], "")
-            self.assertIs(item2["approvable"], True)
+            self.assertNotIn("approvable", item2)
+            self.assertNotIn("request_hash", item2)
 
             saved_titles = poll.load_json(poll.TITLES_FILE, {})
             self.assertLessEqual(len(saved_titles), 500)
@@ -1208,7 +871,7 @@ class HardeningTests(unittest.TestCase):
     # ---- 5. QML sanitization & Readiness/watchdog timing parity --------------
 
     def test_qml_sanitization_and_watchdog_contract(self):
-        # Verify Readiness.js MAX_POLL_OVERRUN_MS > SeerrService.qml pollTimeoutMs/actionTimeoutMs
+        # Verify Readiness.js MAX_POLL_OVERRUN_MS > SeerrService.qml pollTimeoutMs
         with open(os.path.join(PLUGIN_DIR, "Readiness.js")) as f:
             readiness_src = f.read()
         with open(os.path.join(PLUGIN_DIR, "SeerrService.qml")) as f:
@@ -1216,55 +879,36 @@ class HardeningTests(unittest.TestCase):
 
         m_overrun = re.search(r"MAX_POLL_OVERRUN_MS\s*=\s*(\d+)", readiness_src)
         m_poll_tmo = re.search(r"readonly property int pollTimeoutMs:\s*(\d+)", svc_src)
-        m_act_tmo = re.search(r"readonly property int actionTimeoutMs:\s*(\d+)", svc_src)
         self.assertIsNotNone(m_overrun)
         self.assertIsNotNone(m_poll_tmo)
-        self.assertIsNotNone(m_act_tmo)
         overrun = int(m_overrun.group(1))
         poll_tmo = int(m_poll_tmo.group(1))
-        act_tmo = int(m_act_tmo.group(1))
         self.assertGreaterEqual(overrun, 25000)
         self.assertGreater(overrun, poll_tmo)
         self.assertGreater(poll_tmo, 18000)
-        self.assertGreater(act_tmo, 18000)
 
-        # Verify actionWatchdog sets actionTimedOut, failedId, actionError, clears busyId, stops action, refreshes
-        m_aw = re.search(r"id:\s*actionWatchdog\b[\s\S]*?onTriggered:\s*\{([\s\S]*?)\n\s*\}", svc_src)
-        self.assertIsNotNone(m_aw)
-        aw_body = m_aw.group(1)
-        for token in (
-            "svc.actionTimedOut = true",
-            "svc.failedId = svc.busyId",
-            'svc.actionError = "timed out"',
-            "svc.busyId = 0",
-            "action.running = false",
-            "svc.refresh()",
+        for absent_svc in (
+            "actionWatchdog",
+            "actionTimeoutMs",
+            "function act",
+            "function approve",
+            "function decline",
+            "cleanOriginId",
+            "cleanRequestHash",
+            "busyId",
+            "failedId",
+            "actionError",
         ):
-            self.assertIn(token, aw_body)
-
-        # Verify act() passes pinned endpoint, origin_id, and request_hash to backend.sh and refuses when absent.
-        m_act = re.search(r"function act\([\s\S]*?\n  \}", svc_src)
-        self.assertIsNotNone(m_act)
-        act_body = m_act.group(0)
-        for token in (
-            '["bash", pluginDir + "/backend.sh", verb, String(numId), ep, orig, reqHash]',
-            "if (!ep || !orig)",
-            "if (!reqHash)",
-        ):
-            self.assertIn(token, act_body)
+            self.assertNotIn(absent_svc, svc_src)
 
         with open(os.path.join(PLUGIN_DIR, "Panel.qml")) as f:
             panel_src = f.read()
-        self.assertIn(
-            "seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id, modelData.request_hash)",
-            panel_src,
-        )
-        self.assertIn(
-            "seerr.decline(modelData.id, modelData.endpoint, modelData.origin_id, modelData.request_hash)",
-            panel_src,
-        )
-        self.assertIn("enabled: seerr.busyId === 0 && row.canApprove", panel_src)
-        self.assertIn("enabled: seerr.busyId === 0 && row.validTarget", panel_src)
+        for absent_panel in ("seerr.approve", "seerr.decline", "canApprove", "actionError", "busyId", "failedId"):
+            self.assertNotIn(absent_panel, panel_src)
+        self.assertIn('tooltipText: "Review in Seerr"', panel_src)
+        self.assertIn("visible: row.validWebUrl", panel_src)
+        self.assertIn("Qt.openUrlExternally(modelData.web_url)", panel_src)
+        self.assertIn("if (/^https?:\\/\\//i.test(modelData.web_url))", panel_src)
         # Posters must never be instantiated while the popup is closed and must be opt-in.
         self.assertIn("model: root.opened ? seerr.requests : []", panel_src)
         self.assertIn("active: root.opened && root.showPosters && row.validPoster", panel_src)
@@ -1274,6 +918,8 @@ class HardeningTests(unittest.TestCase):
 
         with open(os.path.join(PLUGIN_DIR, "manifest.json")) as f:
             manifest = json.load(f)
+        self.assertNotIn("approves or declines", manifest["description"].lower())
+        self.assertNotIn("approves or declines", manifest["barWidget"]["description"].lower())
         self.assertIs(manifest["barWidget"]["defaults"]["showPosters"], False)
         poster_schema = [s for s in manifest["barWidget"]["schema"] if s["key"] == "showPosters"]
         self.assertEqual(len(poster_schema), 1)
@@ -1285,9 +931,8 @@ class HardeningTests(unittest.TestCase):
             readme = f.read()
         self.assertIn("image.tmdb.org", readme)
         self.assertIn("showPosters", readme)
-        self.assertIn("./backend.sh approve 140 lan <origin_id> <request_hash>", readme)
-        self.assertIn("./backend.sh decline 140 lan <origin_id> <request_hash>", readme)
-        self.assertNotRegex(readme, r"\./backend\.sh (?:approve|decline) 140\s*(?:#|\n)")
+        self.assertNotIn("./backend.sh approve", readme)
+        self.assertNotIn("./backend.sh decline", readme)
 
         # Execute SeerrService.qml's JS helper functions under Node to verify exact runtime behavior.
         fn_block = re.search(
@@ -1308,14 +953,6 @@ assert.equal(cleanWebUrl("file:///etc/passwd"), "");
 assert.equal(cleanEndpoint("lan"), "lan");
 assert.equal(cleanEndpoint("public"), "public");
 assert.equal(cleanEndpoint("other"), "");
-const validOrig = "0123456789abcdef0123456789abcdef";
-const validHash = "fedcba9876543210fedcba9876543210";
-assert.equal(cleanOriginId(validOrig), validOrig);
-assert.equal(cleanOriginId("not-hex"), "");
-assert.equal(cleanOriginId("0123456789ABCDEF0123456789ABCDEF"), "");
-assert.equal(cleanRequestHash(validHash), validHash);
-assert.equal(cleanRequestHash("not-hex"), "");
-assert.equal(cleanRequestHash("FEDCBA9876543210FEDCBA9876543210"), "");
 const items = sanitizeItems([
   { id: 0, title: "zero" },
   { id: -1, title: "neg" },
@@ -1328,13 +965,11 @@ const items = sanitizeItems([
     poster: "https://evil.example/p.jpg",
     seasons: "S".repeat(120),
     is4k: true,
-    approvable: false,
-    request_hash: validHash,
     requested_by: "U".repeat(150),
     created_at: "C".repeat(60),
     web_url: "javascript:void(0)"
   }
-], "public", validOrig);
+]);
 assert.equal(items.length, 1);
 assert.equal(items[0].id, 5);
 assert.equal(items[0].type, "movie");
@@ -1343,245 +978,20 @@ assert.equal(items[0].year.length, 10);
 assert.equal(items[0].poster, "");
 assert.equal(items[0].seasons.length, 80);
 assert.equal(items[0].is4k, true);
-assert.equal(items[0].approvable, false);
-assert.equal(items[0].request_hash, validHash);
+assert.equal("approvable" in items[0], false);
+assert.equal("request_hash" in items[0], false);
+assert.equal("endpoint" in items[0], false);
+assert.equal("origin_id" in items[0], false);
 assert.equal(items[0].requested_by.length, 100);
 assert.equal(items[0].created_at.length, 40);
 assert.equal(items[0].web_url, "");
-assert.equal(items[0].endpoint, "public");
-assert.equal(items[0].origin_id, validOrig);
-const badItems = sanitizeItems([{ id: 6, title: "ok", request_hash: "short" }], "bogus", "short");
-assert.equal(badItems[0].endpoint, "");
-assert.equal(badItems[0].origin_id, "");
-assert.equal(badItems[0].request_hash, "");
-assert.equal(badItems[0].is4k, false);
-assert.equal(badItems[0].approvable, true);
+const okItems = sanitizeItems([{ id: 6, title: "ok", web_url: "https://seerr.example/movie/6" }]);
+assert.equal(okItems[0].is4k, false);
+assert.equal(okItems[0].web_url, "https://seerr.example/movie/6");
 """
         )
         res = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0, res.stderr)
-
-    # ---- 6. Request-fingerprint & season-change race protections -----------
-
-    def test_request_fingerprint_season_guard_and_races(self):
-        # Live server simulation: list response includes extra keys (canRemove, profileName, media.seasons)
-        # that detail response omits/changes -> request_fingerprint must match across list vs detail!
-        base_movie = {
-            "id": 7,
-            "status": 1,
-            "type": "movie",
-            "is4k": False,
-            "media": {"tmdbId": 555, "mediaType": "movie", "seasons": []},
-            "requestedBy": {"id": 2, "displayName": "requester", "permissions": 32},
-            "seasons": [],
-            "updatedAt": "2026-08-09T13:38:48.000Z",
-            "profileId": 3,
-            "serverId": 0,
-            "rootFolder": "/movies",
-            "canRemove": False,
-            "profileName": "HD",
-        }
-        base_tv = {
-            "id": 7,
-            "status": 1,
-            "type": "tv",
-            "is4k": False,
-            "media": {"tmdbId": 556, "mediaType": "tv", "seasons": [{"seasonNumber": 1}]},
-            "requestedBy": {"id": 2, "displayName": "requester", "permissions": 32},
-            "seasons": [{"seasonNumber": 1}],
-            "updatedAt": "2026-08-09T13:38:48.000Z",
-            "profileId": 3,
-            "serverId": 0,
-            "rootFolder": "/tv",
-            "canRemove": False,
-            "profileName": "HD",
-        }
-        state = {"list_item": dict(base_movie), "detail_item": None, "post_item": None}
-
-        def set_item(item):
-            state["list_item"] = dict(item)
-            det = {k: v for k, v in item.items() if k not in ("canRemove", "profileName")}
-            media = dict(item.get("media") or {})
-            media.pop("seasons", None)
-            det["media"] = media
-            state["detail_item"] = det
-
-        set_item(base_movie)
-        posts = []
-        gets = []
-
-        class RaceHandler(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                gets.append(self.path)
-                if self.path == "/api/v1/request/count":
-                    _send_json(self, 200, {"pending": 1})
-                elif self.path.startswith("/api/v1/request?"):
-                    _send_json(self, 200, {"results": [state["list_item"]]})
-                elif self.path == "/api/v1/movie/555":
-                    _send_json(self, 200, {"title": "Sample Film", "releaseDate": "2024-01-01"})
-                elif self.path == "/api/v1/tv/556":
-                    _send_json(self, 200, {"name": "Sample Series", "firstAirDate": "2024-01-01"})
-                elif self.path == "/api/v1/request/7":
-                    _send_json(self, 200, state["detail_item"])
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-
-            def do_POST(self):
-                posts.append(self.path)
-                status = 3 if self.path.endswith("/decline") else 2
-                if state["post_item"] is not None:
-                    res = dict(state["post_item"])
-                else:
-                    res = dict(state["detail_item"], status=status)
-                _send_json(self, 200, res)
-
-            def log_message(self, *args):
-                pass
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RaceHandler)
-        port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        try:
-            cfg = os.path.join(self.tmp.name, "race_cfg.json")
-            with open(cfg, "w") as f:
-                json.dump({"url": "http://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
-            env = dict(os.environ, OMARCHY_SEERR_CONFIG=cfg, XDG_STATE_HOME=self.state_home)
-
-            def run_sh(*args):
-                p = subprocess.run([os.path.join(PLUGIN_DIR, "backend.sh"), *args], env=env, capture_output=True, text=True, timeout=10)
-                return p.returncode, json.loads(p.stdout)
-
-            # 1. Standard movie request is approvable and emits valid 32-hex fingerprint matching detail response.
-            rc, polled = run_sh("poll")
-            self.assertEqual(rc, 0)
-            row = polled["requests"][0]
-            self.assertIs(row["approvable"], True)
-            self.assertRegex(row["request_hash"], r"^[0-9a-f]{32}$")
-            old_hash = row["request_hash"]
-            ep, orig = polled["endpoint"], polled["origin_id"]
-
-            # 2. Mutate movie request on server before approval -> every mutation blocks pre-POST (0 POSTs).
-            mutations = [
-                {"is4k": True},
-                {"updatedAt": "2026-08-09T14:00:00.000Z"},
-                {"profileId": 9},
-                {"serverId": 2},
-                {"rootFolder": "/movies-alt"},
-                {"status": 2},
-            ]
-            for patch in mutations:
-                saved_item = dict(state["list_item"])
-                set_item(dict(saved_item, **patch))
-                posts.clear()
-                rc_m, res_m = run_sh("approve", "7", ep, orig, old_hash)
-                self.assertEqual(rc_m, 1, patch)
-                self.assertFalse(res_m["ok"], patch)
-                self.assertEqual(res_m["error"], "request changed", (patch, res_m))
-                self.assertEqual(posts, [], "POST was sent despite pre-flight mutation: %r" % (patch,))
-                set_item(saved_item)
-
-            # Matching fingerprint on standard movie request approves cleanly.
-            posts.clear()
-            rc_ok, res_ok = run_sh("approve", "7", ep, orig, old_hash)
-            self.assertEqual(rc_ok, 0, res_ok)
-            self.assertEqual(res_ok, {"ok": True, "id": 7, "action": "approve"})
-            self.assertEqual(posts, ["/api/v1/request/7/approve"])
-
-            # 3. Post-POST concurrent race detection on movie approval.
-            for post_patch, want_err in (
-                ({"status": 2, "seasons": [{"seasonNumber": 1}]}, "approved request changed"),
-                ({"status": 2, "is4k": True}, "approved request changed"),
-                ({"status": 2, "media": {"tmdbId": 999, "mediaType": "movie"}}, "approved request changed"),
-            ):
-                state["post_item"] = dict(state["detail_item"], **post_patch)
-                rc_r, res_r = run_sh("approve", "7", ep, orig, old_hash)
-                self.assertEqual(rc_r, 1, post_patch)
-                self.assertEqual(res_r["error"], want_err, (post_patch, res_r))
-            state["post_item"] = None
-
-            # 4. ALL TV requests (including normal S1, 60 seasons S1-S60, >80 chars, and malformed seasons)
-            #    must leave approval to Seerr's native web UI (approvable=False, approve refused with 0 POSTs),
-            #    while decline still works and detects season mutations before POST!
-            for label, seasons_list, want_label in (
-                ("single season", [{"seasonNumber": 1}], "S1"),
-                ("two seasons", [{"seasonNumber": 1}, {"seasonNumber": 2}], "S1, S2"),
-                ("60 contiguous seasons", [{"seasonNumber": n} for n in range(1, 61)], "S1-S60"),
-                ("30 non-contiguous seasons", [{"seasonNumber": n * 2 + 1} for n in range(30)], None),
-                ("malformed season", [{"seasonNumber": "bad"}], ""),
-            ):
-                tv_item = dict(base_tv, seasons=seasons_list)
-                set_item(tv_item)
-                rc, poll_tv = run_sh("poll")
-                self.assertEqual(rc, 0, label)
-                row_tv = poll_tv["requests"][0]
-                if want_label is not None:
-                    self.assertEqual(row_tv["seasons"], want_label, label)
-                else:
-                    self.assertLessEqual(len(row_tv["seasons"]), poll.MAX_SEASONS_LEN)
-                    self.assertTrue(row_tv["seasons"].endswith("…"))
-                self.assertIs(row_tv["approvable"], False, label)
-                posts.clear()
-                rc_app, res_app = run_sh("approve", "7", ep, orig, row_tv["request_hash"])
-                self.assertEqual(rc_app, 1, label)
-                self.assertEqual(res_app["error"], "tv requests must be approved in Seerr", (label, res_app))
-                self.assertEqual(posts, [], "TV approve sent POST for %s!" % label)
-
-            # Mutating season 55 (past MAX_ITEMS=50) changes request_hash and blocks even decline.
-            s60 = [{"seasonNumber": n} for n in range(1, 61)]
-            set_item(dict(base_tv, seasons=s60))
-            rc, poll_60 = run_sh("poll")
-            h60 = poll_60["requests"][0]["request_hash"]
-            set_item(dict(base_tv, seasons=[{"seasonNumber": n} for n in range(1, 61) if n != 55]))
-            posts.clear()
-            rc_mut_dec, res_mut_dec = run_sh("decline", "7", ep, orig, h60)
-            self.assertEqual(rc_mut_dec, 1)
-            self.assertEqual(res_mut_dec["error"], "request changed")
-            self.assertEqual(posts, [])
-
-            # Unchanged TV decline succeeds cleanly.
-            posts.clear()
-            rc_dec, res_dec = run_sh("decline", "7", ep, orig, poll.request_fingerprint(state["detail_item"]))
-            self.assertEqual(rc_dec, 0, res_dec)
-            self.assertEqual(posts, ["/api/v1/request/7/decline"])
-
-            # 5. REQUEST_ADVANCED requester on a movie request -> approvable=False, approve refused pre-POST, decline allowed.
-            adv_movie = dict(
-                base_movie,
-                requestedBy={"id": 9, "displayName": "power-user", "permissions": 32 | 8192},
-            )
-            set_item(adv_movie)
-            rc, poll_adv = run_sh("poll")
-            self.assertEqual(rc, 0)
-            row_adv = poll_adv["requests"][0]
-            self.assertIs(row_adv["approvable"], False)
-            posts.clear()
-            rc_adv, res_adv = run_sh("approve", "7", ep, orig, row_adv["request_hash"])
-            self.assertEqual(rc_adv, 1)
-            self.assertEqual(res_adv["error"], "mutable requests must be approved in Seerr", res_adv)
-            self.assertEqual(posts, [])
-            rc_adv_dec, res_adv_dec = run_sh("decline", "7", ep, orig, row_adv["request_hash"])
-            self.assertEqual(rc_adv_dec, 0, res_adv_dec)
-            self.assertEqual(posts, ["/api/v1/request/7/decline"])
-
-            # 6. Movie request with unexpected seasons or weird type -> approvable=False, approve refused pre-POST.
-            for bad_item in (
-                dict(base_movie, seasons=[{"seasonNumber": 1}]),
-                dict(base_movie, type="weird"),
-            ):
-                set_item(bad_item)
-                rc, poll_bad = run_sh("poll")
-                self.assertEqual(rc, 0)
-                row_bad = poll_bad["requests"][0]
-                self.assertIs(row_bad["approvable"], False)
-                posts.clear()
-                rc_bad, res_bad = run_sh("approve", "7", ep, orig, row_bad["request_hash"])
-                self.assertEqual(rc_bad, 1)
-                self.assertEqual(res_bad["error"], "request must be approved in Seerr", res_bad)
-                self.assertEqual(posts, [])
-        finally:
-            srv.shutdown()
-            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -17,8 +17,9 @@ pending all day is resolved once rather than once per poll.
 
 Two addresses. `url` is the LAN endpoint and is always tried first; `public_url`
 is reached only when the LAN one fails, so the widget keeps working away from
-home without sending an all-day poll across the public edge while at home. The
-approve/decline actions live here too, so they take the same road as the poll.
+home without sending an all-day poll across the public edge while at home. This
+plugin is strictly read-only (GET-only); reviewing, approving, or declining
+requests happens in Seerr's web UI.
 """
 
 import hashlib
@@ -70,9 +71,8 @@ POSTER_BASE = "https://image.tmdb.org/t/p/w185"
 
 # Whole-operation wall-clock budgets (monotonic seconds) and notification bounds.
 # Keeps a slow, stalled, or hostile server (or a wedged notification daemon)
-# from occupying the single poll or action worker across refresh intervals.
+# from occupying the poll worker across refresh intervals.
 POLL_DEADLINE_SEC = 14.0
-ACTION_DEADLINE_SEC = 12.0
 NOTIFY_TIMEOUT = 5.0
 MAX_NOTIFICATIONS = 5
 
@@ -94,14 +94,6 @@ MAX_NOTIFY_BODY_LEN = 300
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
 _POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{1,128}$")
-_ORIGIN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
-_REQUEST_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
-
-# Seerr Permission bitflags (server/lib/permissions.ts) used to identify
-# requesters allowed to modify request server/profile/rootFolder via PUT.
-_PERM_ADMIN = 2
-_PERM_MANAGE_REQUESTS = 16
-_PERM_REQUEST_ADVANCED = 8192
 
 
 def die(msg):
@@ -625,7 +617,8 @@ def _read_bounded(resp, timeout):
     return b"".join(chunks)
 
 
-def _call(which, base, path, method, timeout):
+def _call(which, base, path, timeout):
+    """Issue one read-only GET call to a validated Seerr endpoint."""
     # Validate the configured base URL before appending API path/query: all
     # unattended non-loopback requests require verified HTTPS, plain HTTP is
     # allowed only for loopback, and userinfo/query/fragment/control chars on
@@ -635,7 +628,7 @@ def _call(which, base, path, method, timeout):
     eff = _effective_timeout(timeout)
     req = urllib.request.Request(
         url,
-        method=method,
+        method="GET",
         headers={"X-Api-Key": API_KEY, "Accept": "application/json"},
     )
     try:
@@ -684,7 +677,6 @@ def _call(which, base, path, method, timeout):
 # the LAN timeout should be paid at most once per poll, not once per item.
 _chosen = None
 _LAST_ENDPOINT = None
-_LAST_ORIGIN_ID = None
 
 
 def _canonical_origin(base):
@@ -716,14 +708,6 @@ def _origin_id(base):
     return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
 
 
-def _configured_endpoint(which):
-    if which == "lan":
-        return ("lan", URL, LAN_TIMEOUT) if URL else None
-    if which == "public":
-        return ("public", PUBLIC_URL, PUBLIC_TIMEOUT) if PUBLIC_URL else None
-    return None
-
-
 def _sticky_public_valid(state, now=None, expected_origin_id=None):
     if not isinstance(state, dict) or state.get("which") != "public":
         return False
@@ -742,48 +726,18 @@ def _sticky_public_valid(state, now=None, expected_origin_id=None):
     return 0 <= age < PUBLIC_STICKY_SEC
 
 
-def api(path, method="GET", endpoint=None, origin_id=None):
-    """Call Seerr with a single bounded iterative pass over unique endpoints.
+def api(path):
+    """Call Seerr with a single bounded iterative pass of read-only GET calls.
 
-    Read-only GET calls try [public, lan] when a valid sticky-public state
-    exists, otherwise [lan, public]. Each unique endpoint is attempted at most
-    once per call, so an unwritable endpoint.json can never cause recursion.
-
-    State-changing methods (such as POST) require both an explicit endpoint
-    ("lan" or "public") and a matching 32-hex origin_id, never choose a
-    destination from current configuration or cached endpoint.json state, and
-    never fail over or retry against another configured origin.
+    Tries [public, lan] when a valid sticky-public state exists, otherwise
+    [lan, public]. Each unique endpoint is attempted at most once per call, so
+    an unwritable endpoint.json can never cause recursion.
     """
-    global _chosen, _LAST_ENDPOINT, _LAST_ORIGIN_ID
-    method_upper = method.upper() if isinstance(method, str) else ""
-
-    if method_upper != "GET" or endpoint is not None or origin_id is not None:
-        if endpoint is None and origin_id is None:
-            raise EndpointRefused("missing endpoint origin")
-        if endpoint not in ("lan", "public"):
-            raise EndpointRefused("invalid endpoint")
-        if method_upper != "GET" or origin_id is not None:
-            if origin_id is None:
-                raise EndpointRefused("missing endpoint origin")
-            if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
-                raise EndpointRefused("invalid origin")
-        cand = _configured_endpoint(endpoint)
-        if cand is None:
-            raise EndpointRefused("endpoint not configured")
-        which, base, tmo = cand
-        actual_origin = _origin_id(base)
-        if origin_id is not None and (not actual_origin or actual_origin != origin_id):
-            raise EndpointRefused("endpoint changed")
-        result = _call(which, base, path, method, tmo)
-        _chosen = (which, base, tmo)
-        _LAST_ENDPOINT = which
-        _LAST_ORIGIN_ID = actual_origin
-        return result
+    global _chosen, _LAST_ENDPOINT
 
     if _chosen:
         _LAST_ENDPOINT = _chosen[0]
-        _LAST_ORIGIN_ID = _origin_id(_chosen[1])
-        return _call(_chosen[0], _chosen[1], path, method, _chosen[2])
+        return _call(_chosen[0], _chosen[1], path, _chosen[2])
 
     state = load_json(ENDPOINT_FILE, {})
     if not isinstance(state, dict):
@@ -810,18 +764,18 @@ def api(path, method="GET", endpoint=None, origin_id=None):
     last = None
     for which, base, tmo in candidates:
         try:
-            result = _call(which, base, path, method, tmo)
+            result = _call(which, base, path, tmo)
             _chosen = (which, base, tmo)
             _LAST_ENDPOINT = which
-            _LAST_ORIGIN_ID = _origin_id(base)
+            cur_origin = _origin_id(base)
             if (
                 which != state.get("which")
                 or which == "public"
-                or state.get("origin_id") != _LAST_ORIGIN_ID
+                or state.get("origin_id") != cur_origin
             ):
                 save_json(
                     ENDPOINT_FILE,
-                    {"which": which, "since": time.time(), "origin_id": _LAST_ORIGIN_ID},
+                    {"which": which, "since": time.time(), "origin_id": cur_origin},
                 )
             return result
         except (AuthError, PollTimeout, EndpointRefused):
@@ -844,15 +798,6 @@ def current_endpoint():
     if isinstance(state, dict) and state.get("which") in ("lan", "public"):
         return state["which"]
     return "lan"
-
-
-def current_origin_id():
-    if _LAST_ORIGIN_ID:
-        return _LAST_ORIGIN_ID
-    if _chosen:
-        return _origin_id(_chosen[1])
-    cand = _configured_endpoint(current_endpoint())
-    return _origin_id(cand[1]) if cand else ""
 
 
 def api_or_die(path):
@@ -1073,8 +1018,8 @@ def resolve_title(media_type, tmdb_id, titles):
         d = api("/api/v1/%s/%d" % (kind, tmdb_id))
     except Exception:
         # A detail lookup that fails or hits the poll deadline must not sink the
-        # whole poll -- the request still needs approving, and the id is enough
-        # to act on.
+        # whole poll -- the request is still pending, and the id is enough to
+        # open in Seerr.
         rem_after = _remaining()
         if rem_after is not None and rem_after <= 0.05:
             _disarm_alarm()
@@ -1162,70 +1107,6 @@ def season_label(seasons):
     return format_season_label(seasons)[0]
 
 
-def request_fingerprint(r):
-    """32-hex SHA-256 digest of request scope and identity shown to the approver."""
-    if not isinstance(r, dict):
-        r = {}
-    media = r.get("media") if isinstance(r.get("media"), dict) else {}
-    by = r.get("requestedBy") if isinstance(r.get("requestedBy"), dict) else {}
-    raw_type = media.get("mediaType") or r.get("type") or "movie"
-    media_type = "tv" if raw_type == "tv" else "movie"
-    tmdb_raw = media.get("tmdbId")
-    tmdb_id = tmdb_raw if (isinstance(tmdb_raw, int) and not isinstance(tmdb_raw, bool)) else None
-    req_id = r.get("id")
-    req_status = r.get("status")
-    by_id = by.get("id")
-    by_name = by.get("displayName") or by.get("username") or ""
-    payload = {
-        "id": req_id if (isinstance(req_id, int) and not isinstance(req_id, bool)) else None,
-        "status": req_status if (isinstance(req_status, int) and not isinstance(req_status, bool)) else None,
-        "type": media_type,
-        "tmdb_id": tmdb_id,
-        "is4k": bool(r.get("is4k", False)),
-        "seasons": canonical_seasons(r.get("seasons")),
-        "requested_by_id": by_id if (isinstance(by_id, int) and not isinstance(by_id, bool)) else None,
-        "requested_by_name": by_name if isinstance(by_name, str) else "",
-        "updated_at": r.get("updatedAt") if isinstance(r.get("updatedAt"), str) else "",
-        "profile_id": r.get("profileId"),
-        "server_id": r.get("serverId"),
-        "root_folder": r.get("rootFolder") if isinstance(r.get("rootFolder"), str) else "",
-    }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:32]
-
-
-def _approval_block_reason(r):
-    """Return a refusal reason when a pending request may be mutated via Seerr PUT.
-
-    Seerr's POST /api/v1/request/<id>/approve has no conditional/If-Match check.
-    Leave TV requests (whose seasons can be edited before approval), non-movie/
-    unusual-season requests, and movie requests from REQUEST_ADVANCED users to
-    Seerr's native web review flow.
-    """
-    if not isinstance(r, dict):
-        return "request must be approved in Seerr"
-    media = r.get("media") if isinstance(r.get("media"), dict) else {}
-    req_type = r.get("type")
-    media_type = media.get("mediaType")
-    if req_type == "tv" or media_type == "tv":
-        return "tv requests must be approved in Seerr"
-    if req_type != "movie" or media_type not in (None, "", "movie"):
-        return "request must be approved in Seerr"
-    s_info = canonical_seasons(r.get("seasons"))
-    if s_info["malformed"] or s_info["raw_count"] > 0 or s_info["numbers"]:
-        return "request must be approved in Seerr"
-    by = r.get("requestedBy") if isinstance(r.get("requestedBy"), dict) else {}
-    perms = by.get("permissions")
-    if (
-        isinstance(perms, int)
-        and not isinstance(perms, bool)
-        and (perms & _PERM_REQUEST_ADVANCED)
-        and not (perms & (_PERM_ADMIN | _PERM_MANAGE_REQUESTS))
-    ):
-        return "mutable requests must be approved in Seerr"
-    return None
-
-
 def _format_notify_body(text):
     """Strip control chars/newlines, escape markup, and cap to MAX_NOTIFY_BODY_LEN."""
     clean = _sanitize_text(text, MAX_NOTIFY_BODY_LEN)
@@ -1291,157 +1172,15 @@ def notify(items):
         _send_notification("%d more %s need approval" % (extra, noun))
 
 
-def act(verb, req_id, endpoint=None, origin_id=None, request_hash=None):
-    """Approve or decline one request after verifying live state matches request_hash."""
-    def out(obj, code):
-        _disarm_alarm()
-        print(json.dumps(obj, separators=(",", ":")))
-        sys.exit(code)
-
-    if verb not in ("approve", "decline"):
-        out({"ok": False, "error": "unknown command"}, 1)
-    if (
-        not isinstance(req_id, str)
-        or not req_id
-        or not req_id.isascii()
-        or not req_id.isdigit()
-        or int(req_id) <= 0
-    ):
-        out({"ok": False, "error": "bad request id"}, 1)
-    if endpoint is None and origin_id is None:
-        out({"ok": False, "error": "missing endpoint origin"}, 1)
-    if endpoint not in ("lan", "public"):
-        out({"ok": False, "error": "invalid endpoint"}, 1)
-    if origin_id is None:
-        out({"ok": False, "error": "missing endpoint origin"}, 1)
-    if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
-        out({"ok": False, "error": "invalid origin"}, 1)
-    if request_hash is None:
-        out({"ok": False, "error": "missing request fingerprint"}, 1)
-    if not isinstance(request_hash, str) or not _REQUEST_HASH_RE.fullmatch(request_hash):
-        out({"ok": False, "error": "invalid request fingerprint"}, 1)
-
-    expected_id = int(req_id)
-    _start_deadline(ACTION_DEADLINE_SEC)
-    try:
-        # Re-fetch the live pending request on the pinned origin right before acting
-        # so edits (e.g. added/removed seasons via PUT /api/v1/request/:id) abort
-        # cleanly instead of approving scopes the reviewer never saw.
-        live = api(
-            "/api/v1/request/%d" % expected_id,
-            method="GET",
-            endpoint=endpoint,
-            origin_id=origin_id,
-        )
-        if not isinstance(live, dict) or not live or live.get("error"):
-            out({"ok": False, "error": "invalid response"}, 1)
-        live_id = live.get("id")
-        if isinstance(live_id, bool) or not isinstance(live_id, int) or live_id != expected_id:
-            out({"ok": False, "error": "invalid response"}, 1)
-        live_status = live.get("status")
-        if isinstance(live_status, bool) or not isinstance(live_status, int) or live_status != 1:
-            out({"ok": False, "error": "request changed"}, 1)
-        if request_fingerprint(live) != request_hash:
-            out({"ok": False, "error": "request changed"}, 1)
-        live_media = live.get("media") if isinstance(live.get("media"), dict) else {}
-        raw_live_type = live_media.get("mediaType") or live.get("type") or "movie"
-        live_type = "tv" if raw_live_type == "tv" else "movie"
-        if verb == "approve":
-            block_reason = _approval_block_reason(live)
-            if block_reason is not None:
-                out({"ok": False, "error": block_reason}, 1)
-
-        res = api(
-            "/api/v1/request/%d/%s" % (expected_id, verb),
-            method="POST",
-            endpoint=endpoint,
-            origin_id=origin_id,
-        )
-    except AuthError:
-        out({"ok": False, "error": "auth failed"}, 1)
-    except PollTimeout:
-        out({"ok": False, "error": "timed out"}, 1)
-    except EndpointRefused as e:
-        out({"ok": False, "error": str(e)}, 1)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            out({"ok": False, "error": "request %d is gone" % expected_id}, 1)
-        out({"ok": False, "error": "http %d" % e.code}, 1)
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, ssl.SSLError):
-            out({"ok": False, "error": "tls verify failed"}, 1)
-        out({"ok": False, "error": "unreachable"}, 1)
-    except ssl.SSLError:
-        out({"ok": False, "error": "tls verify failed"}, 1)
-    except Exception:
-        out({"ok": False, "error": "unreachable"}, 1)
-    finally:
-        _disarm_alarm()
-
-    if not isinstance(res, dict) or not res:
-        out({"ok": False, "error": "invalid response"}, 1)
-    if res.get("error"):
-        err_msg = _sanitize_text(str(res.get("error")), 120) or "failed"
-        out({"ok": False, "error": err_msg}, 1)
-    got_id = res.get("id")
-    if isinstance(got_id, bool) or not isinstance(got_id, int) or got_id != expected_id:
-        out({"ok": False, "error": "invalid response"}, 1)
-    got_status = res.get("status")
-    expected_status = 2 if verb == "approve" else 3
-    if (
-        isinstance(got_status, bool)
-        or not isinstance(got_status, int)
-        or got_status != expected_status
-    ):
-        out({"ok": False, "error": "invalid response"}, 1)
-
-    if verb == "approve":
-        # Detect a concurrent edit landing between pre-flight GET and POST.
-        live_seasons = canonical_seasons(live.get("seasons"))
-        if "seasons" in res:
-            if canonical_seasons(res.get("seasons")) != live_seasons:
-                out({"ok": False, "error": "approved request changed"}, 1)
-        elif live_type == "tv" and live_seasons["raw_count"] > 0:
-            out({"ok": False, "error": "invalid response"}, 1)
-        if "is4k" in res and bool(res.get("is4k")) != bool(live.get("is4k", False)):
-            out({"ok": False, "error": "approved request changed"}, 1)
-        res_media = res.get("media")
-        if isinstance(res_media, dict) and isinstance(live_media, dict):
-            res_tmdb = res_media.get("tmdbId")
-            live_tmdb = live_media.get("tmdbId")
-            if (
-                isinstance(res_tmdb, int) and not isinstance(res_tmdb, bool)
-                and isinstance(live_tmdb, int) and not isinstance(live_tmdb, bool)
-                and res_tmdb != live_tmdb
-            ):
-                out({"ok": False, "error": "approved request changed"}, 1)
-            res_mt = res_media.get("mediaType")
-            live_mt = live_media.get("mediaType")
-            if isinstance(res_mt, str) and isinstance(live_mt, str) and res_mt != live_mt:
-                out({"ok": False, "error": "approved request changed"}, 1)
-
-    out({"ok": True, "id": expected_id, "action": verb}, 0)
-
-
 def main():
-    global _LAST_ENDPOINT, _LAST_ORIGIN_ID
+    global _LAST_ENDPOINT
     if not URL or not API_KEY:
         die("not configured")
 
     _LAST_ENDPOINT = None
-    _LAST_ORIGIN_ID = None
 
-    if len(sys.argv) > 1 and sys.argv[1] in ("approve", "decline"):
-        if len(sys.argv) > 6:
-            print(json.dumps({"ok": False, "error": "unknown command"}, separators=(",", ":")))
-            sys.exit(1)
-        act(
-            sys.argv[1],
-            sys.argv[2] if len(sys.argv) > 2 else "",
-            sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "" else None,
-            sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] != "" else None,
-            sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] != "" else None,
-        )
+    if len(sys.argv) > 1:
+        die("unknown command")
 
     _start_deadline(POLL_DEADLINE_SEC)
     try:
@@ -1459,8 +1198,7 @@ def main():
             save_json(SEEN_FILE, [])
             _disarm_alarm()
             print(json.dumps({"ok": True, "pending": 0, "requests": [], "truncated": False,
-                              "endpoint": current_endpoint(),
-                              "origin_id": current_origin_id()}))
+                              "endpoint": current_endpoint()}))
             return
 
         data = api_or_die("/api/v1/request?filter=pending&sort=added&take=%d" % MAX_ITEMS)
@@ -1524,8 +1262,6 @@ def main():
                 "poster": _validate_poster_url(info["poster"]),
                 "seasons": seasons_text,
                 "is4k": bool(r.get("is4k", False)),
-                "approvable": _approval_block_reason(r) is None,
-                "request_hash": request_fingerprint(r),
                 "requested_by": requester,
                 "created_at": created_at,
                 "web_url": web,
@@ -1560,7 +1296,6 @@ def main():
             "requests": out,
             "truncated": pending > len(out) or over_limit,
             "endpoint": current_endpoint(),
-            "origin_id": current_origin_id(),
         }))
     except PollTimeout:
         die("poll timed out")

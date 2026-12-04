@@ -54,18 +54,6 @@ def reply(h, code, body):
     h.wfile.write(body)
 
 
-REQ7 = {
-    "id": 7,
-    "status": 1,
-    "type": "movie",
-    "is4k": False,
-    "media": {"tmdbId": 100, "mediaType": "movie"},
-    "requestedBy": {"id": 1, "displayName": "user"},
-    "seasons": [],
-    "updatedAt": "2026-08-09T13:38:48.000Z",
-}
-
-
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         got = self.headers.get("X-Api-Key", "")
@@ -73,17 +61,12 @@ class H(http.server.BaseHTTPRequestHandler):
             f.write(got)
         if got != KEY:
             return reply(self, 401, json.dumps({}).encode())
-        if self.path == "/api/v1/request/7":
-            return reply(self, 200, json.dumps(REQ7).encode())
         reply(self, 200, json.dumps({"pending": 0}).encode())
 
     def do_POST(self):
-        got = self.headers.get("X-Api-Key", "")
         with open(LOG, "w") as f:
-            f.write(got)
-        ok = got == KEY and self.path.startswith("/api/v1/request/")
-        status = 3 if self.path.endswith("/decline") else 2
-        reply(self, 200 if ok else 401, json.dumps({"id": 7, "status": status}).encode())
+            f.write(self.headers.get("X-Api-Key", ""))
+        reply(self, 405, json.dumps({"error": "unexpected POST"}).encode())
 
     def log_message(self, *a):
         pass
@@ -223,28 +206,19 @@ run "trailing slash on url"  '"ok": true' "{\"url\":\"$U/\",\"api_key\":\"$GOOD_
 DEAD="http://127.0.0.1:1"
 ENDPOINT="$WORK/state/omarchy-seerr/endpoint.json"
 
-origin_id() {
-  python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:32])' "$1"
-}
-REQ7_HASH=$(PYTHONPATH="$PLUGIN" python3 -B - <<'PY'
-import poll
-print(poll.request_fingerprint({
-    "id": 7,
-    "status": 1,
-    "type": "movie",
-    "is4k": False,
-    "media": {"tmdbId": 100, "mediaType": "movie"},
-    "requestedBy": {"id": 1, "displayName": "user"},
-    "seasons": [],
-    "updatedAt": "2026-08-09T13:38:48.000Z",
-}))
-PY
-)
-DEAD_ORIGIN=$(origin_id "$DEAD")
-PUB_ORIGIN=$(origin_id "$UT")
-UR_ORIGIN=$(origin_id "$UR")
-PRIV_ORIGIN=$(origin_id "http://10.0.0.10:5055")
-ROGUE_ORIGIN=$(origin_id "$UT_ROGUE")
+echo "read-only command enforcement:"
+run "approve subcommand is refused pre-network" '"error":"unknown command"' "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\"}" approve 7
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    approve never touched the network"
+else
+  fail=$((fail + 1)); echo "  FAIL  approve sent a request to the server"
+fi
+run "decline subcommand is refused pre-network" '"error":"unknown command"' "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\"}" decline 7
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    decline never touched the network"
+else
+  fail=$((fail + 1)); echo "  FAIL  decline sent a request to the server"
+fi
 
 echo "endpoint fallback:"
 rm -f "$ENDPOINT"
@@ -253,38 +227,6 @@ if grep -q '"which": *"public"' "$ENDPOINT" 2>/dev/null; then
   pass=$((pass + 1)); echo "  ok    the public choice is remembered for the next poll"
 else
   fail=$((fail + 1)); echo "  FAIL  endpoint.json does not record the public choice: $(cat "$ENDPOINT" 2>/dev/null)"
-fi
-run "bare approve request id is refused even with sticky public state" '"error":"missing endpoint origin"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7
-if [ ! -e "$WORK/seen-key.txt" ]; then
-  pass=$((pass + 1)); echo "  ok    bare approve id never touched the network"
-else
-  fail=$((fail + 1)); echo "  FAIL  bare approve id sent a request to the server"
-fi
-run "approve with endpoint only (no origin_id) is refused pre-network" '"error":"missing endpoint origin"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7 public
-if [ ! -e "$WORK/seen-key.txt" ]; then
-  pass=$((pass + 1)); echo "  ok    endpoint-only approve never touched the network"
-else
-  fail=$((fail + 1)); echo "  FAIL  endpoint-only approve sent a request to the server"
-fi
-run "approve without request_hash is refused pre-network" '"error":"missing request fingerprint"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7 public "$PUB_ORIGIN"
-if [ ! -e "$WORK/seen-key.txt" ]; then
-  pass=$((pass + 1)); echo "  ok    approve without request_hash never touched the network"
-else
-  fail=$((fail + 1)); echo "  FAIL  approve without request_hash sent a request to the server"
-fi
-rm -f "$ENDPOINT"
-run "pinned LAN action never fails over from dead LAN to public_url" '"error":"unreachable"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7 lan "$DEAD_ORIGIN" "$REQ7_HASH"
-if [ ! -e "$WORK/seen-key.txt" ]; then
-  pass=$((pass + 1)); echo "  ok    public_url never received a failed-over POST"
-else
-  fail=$((fail + 1)); echo "  FAIL  public_url unexpectedly received a POST after LAN failure"
-fi
-run "pinned action targets public directly with matching origin_id and request_hash" '"ok":true,"id":7,"action":"approve"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7 public "$PUB_ORIGIN" "$REQ7_HASH"
-run "pinned action rejects mismatched origin_id pre-network" '"error":"endpoint changed"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7 public "00000000000000000000000000000000" "$REQ7_HASH"
-if [ ! -e "$WORK/seen-key.txt" ]; then
-  pass=$((pass + 1)); echo "  ok    mismatched origin_id never touched the network"
-else
-  fail=$((fail + 1)); echo "  FAIL  mismatched origin_id sent a request to the server"
 fi
 rm -f "$ENDPOINT"
 run "public_url defaults to web_base" '"endpoint": "public"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"$UT\"}"
@@ -308,7 +250,6 @@ else
 fi
 rm -f "$ENDPOINT" "$CATCH_LOG"
 run "a redirect is refused, not followed" '"error": "http 302"' "{\"url\":\"$UR\",\"api_key\":\"$GOOD_KEY\"}"
-run "an action refuses a redirect too" '"error":"http 302"' "{\"url\":\"$UR\",\"api_key\":\"$GOOD_KEY\"}" approve 7 lan "$UR_ORIGIN" "$REQ7_HASH"
 if [ ! -e "$CATCH_LOG" ]; then
   pass=$((pass + 1)); echo "  ok    the redirect target never received the key"
 else
@@ -320,7 +261,6 @@ run "an oversized response is refused" '"error": "response too large"' "{\"url\"
 echo "non-loopback verified-HTTPS and loopback-only HTTP safety:"
 rm -f "$ENDPOINT"
 LOOPBACK_ERR='"error": "url must be https unless it is a loopback address"'
-LOOPBACK_ACT_ERR='"error":"url must be https unless it is a loopback address"'
 run "an RFC 1918 10/8 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
 run "an RFC 1918 172.16/12 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://172.16.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
 run "an RFC 1918 192.168/16 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://192.168.50.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
@@ -329,7 +269,6 @@ run "a link-local literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":
 run "an IPv6 ULA literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://[fc00::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
 run "an IPv6 link-local literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://[fe80::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
 run "a public literal IP in url over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://203.0.113.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "an action refuses a private literal IP over http://" "$LOOPBACK_ACT_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}" approve 7 lan "$PRIV_ORIGIN" "$REQ7_HASH"
 run "a non-http scheme in url is refused" "$LOOPBACK_ERR" "{\"url\":\"file:///etc/passwd\",\"api_key\":\"$GOOD_KEY\"}"
 run "url with userinfo is refused" '"error": "url must not contain credentials"' "{\"url\":\"https://user:pass@127.0.0.1:$TLS_PORT\",\"api_key\":\"$GOOD_KEY\"}"
 run "url with query is refused" '"error": "url must not contain query or fragment"' "{\"url\":\"https://127.0.0.1:$TLS_PORT?a=1\",\"api_key\":\"$GOOD_KEY\"}"
@@ -346,7 +285,6 @@ echo "verified HTTPS enforcement:"
 rm -f "$ENDPOINT" "$ROGUE_LOG"
 run "a verified https:// url is accepted" '"ok": true' "{\"url\":\"$UT\",\"api_key\":\"$GOOD_KEY\"}"
 run "an untrusted TLS cert is rejected" '"error": "tls verify failed"' "{\"url\":\"$UT_ROGUE\",\"api_key\":\"$GOOD_KEY\"}"
-run "an action rejects an untrusted TLS cert" '"error":"tls verify failed"' "{\"url\":\"$UT_ROGUE\",\"api_key\":\"$GOOD_KEY\"}" approve 7 lan "$ROGUE_ORIGIN" "$REQ7_HASH"
 run "a trusted cert with mismatched hostname is rejected" '"error": "tls verify failed"' "{\"url\":\"$UT_WRONGHOST\",\"api_key\":\"$GOOD_KEY\"}"
 if [ ! -e "$ROGUE_LOG" ]; then
   pass=$((pass + 1)); echo "  ok    the key was never sent over unverified or mismatched TLS"
@@ -455,7 +393,7 @@ def expect_refused(fake_infos, label):
     socket.getaddrinfo = lambda h, p, *a, **kw: fake_infos
     try:
         try:
-            poll._call("lan", "http://box.local:%d" % port, "/api/v1/request/count", "GET", 2.0)
+            poll._call("lan", "http://box.local:%d" % port, "/api/v1/request/count", 2.0)
             raise AssertionError("%s: expected EndpointRefused" % label)
         except poll.EndpointRefused:
             pass
@@ -483,7 +421,7 @@ if os.path.exists(seen_log):
     os.unlink(seen_log)
 socket.getaddrinfo = lambda h, p, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
 try:
-    res = poll._call("lan", "http://box.local:%d" % port, "/api/v1/request/count", "GET", 2.0)
+    res = poll._call("lan", "http://box.local:%d" % port, "/api/v1/request/count", 2.0)
     assert res == {"pending": 0}
     assert open(seen_log).read() == key
 finally:

@@ -28,8 +28,7 @@ Panel {
   // still undecided, and stays hidden ONLY while there is nothing to show -- which
   // is the case at boot, before the first poll has ever landed. Once the widget
   // holds requests it keeps showing them (marked stale) through a failing poll,
-  // so a mid-session blip cannot make it vanish, and approving a request cannot
-  // collapse the anchor the popout is hanging off.
+  // so a mid-session blip cannot collapse the anchor the popout is hanging off.
   readonly property bool barButtonShown: !((seerr.ok && seerr.pending === 0 && root.hideWhenEmpty)
                                            || (!seerr.ok && !seerr.faulted && seerr.count === 0))
 
@@ -237,18 +236,6 @@ Panel {
             font.family: root.fontFamily
           }
 
-          // The last action's failure, kept visible until the next action succeeds.
-          Text {
-            textFormat: Text.PlainText
-            Layout.fillWidth: true
-            visible: seerr.actionError !== ""
-            text: "Action failed — " + seerr.actionError
-            color: root.urgent
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
-          }
-
           Repeater {
             model: root.opened ? seerr.requests : []
             delegate: RowLayout {
@@ -257,19 +244,6 @@ Panel {
               Layout.fillWidth: true
               spacing: Style.space(8)
 
-              readonly property bool validId: typeof modelData.id === "number"
-                                              && isFinite(modelData.id)
-                                              && Math.floor(modelData.id) === modelData.id
-                                              && modelData.id > 0
-              readonly property bool validTarget: validId
-                                                  && (modelData.endpoint === "lan" || modelData.endpoint === "public")
-                                                  && typeof modelData.origin_id === "string"
-                                                  && /^[0-9a-f]{32}$/.test(modelData.origin_id)
-                                                  && typeof modelData.request_hash === "string"
-                                                  && /^[0-9a-f]{32}$/.test(modelData.request_hash)
-              readonly property bool canApprove: validTarget && modelData.approvable !== false
-              readonly property bool busy: validId && seerr.busyId > 0 && seerr.busyId === modelData.id
-              readonly property bool failed: validId && seerr.failedId > 0 && seerr.failedId === modelData.id
               readonly property bool validWebUrl: typeof modelData.web_url === "string"
                                                   && /^https?:\/\//i.test(modelData.web_url)
               readonly property bool validPoster: typeof modelData.poster === "string"
@@ -295,7 +269,6 @@ Panel {
                   fillMode: Image.PreserveAspectFit
                   smooth: true
                   asynchronous: true                  // never let a slow CDN stall the panel
-                  opacity: row.busy ? 0.4 : 1.0
                 }
               }
 
@@ -345,39 +318,22 @@ Panel {
                   maximumLineCount: 3
                   elide: Text.ElideRight
                 }
-
-                Text {
-                  textFormat: Text.PlainText
-                  Layout.fillWidth: true
-                  visible: row.busy || row.failed
-                  text: row.busy ? "working…" : "did not go through"
-                  color: row.failed ? root.urgent : root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                }
               }
 
               PanelActionButton {
                 Layout.alignment: Qt.AlignVCenter
-                iconText: ""
-                tooltipText: row.canApprove
-                             ? "Approve"
-                             : (modelData.type === "tv" ? "Approve TV requests in Seerr" : "Approve in Seerr")
+                visible: row.validWebUrl
+                iconText: ""
+                tooltipText: "Review in Seerr"
                 foreground: root.dim
                 hoverColor: root.accent
-                opacity: row.canApprove ? 1.0 : 0.35
-                enabled: seerr.busyId === 0 && row.canApprove
-                onClicked: seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id, modelData.request_hash)
-              }
-
-              PanelActionButton {
-                Layout.alignment: Qt.AlignVCenter
-                iconText: ""
-                tooltipText: "Decline"
-                foreground: root.dim
-                hoverColor: root.urgent
-                enabled: seerr.busyId === 0 && row.validTarget
-                onClicked: seerr.decline(modelData.id, modelData.endpoint, modelData.origin_id, modelData.request_hash)
+                enabled: row.validWebUrl
+                onClicked: {
+                  if (/^https?:\/\//i.test(modelData.web_url)) {
+                    Qt.openUrlExternally(modelData.web_url)
+                    root.close()
+                  }
+                }
               }
             }
           }

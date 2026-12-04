@@ -1,18 +1,19 @@
 # ky.seerr-requests — design
 
-Bar widget that surfaces Seerr requests awaiting approval, notifies when a
-new one arrives, and approves or declines them in place.
+Bar widget that monitors Seerr requests awaiting approval, notifies when a
+new one arrives, and opens each request in Seerr's web UI to review.
 
 Verified against Seerr **3.4.1** on 2026-08-11. Seerr is the project formed by
 merging Overseerr and Jellyseerr; the API paths below are unchanged from both.
 
 ## Why a bar widget and not a service
 
-The request is "tell me when something needs approval." Approval is an *action*,
-so a notification with no surface to act on just starts a hunt for a browser tab.
-A `bar-widget` is mounted at shell startup and runs its timer continuously — the
-same way `ky.jellyfin-nowplaying` polls every 10s — so it fires the notification
-*and* owns a place to act. A `service` plugin would add nothing and remove the UI.
+The request is "tell me when something needs approval and take me straight
+there." A `bar-widget` is mounted at shell startup and runs its timer
+continuously — the same way `ky.jellyfin-nowplaying` polls every 10s — so it
+fires the notification, shows the live pending count badge, and gives each
+pending request a popup row that opens directly in Seerr. A `service` plugin
+would add nothing and remove the UI.
 
 ## Structure
 
@@ -23,7 +24,7 @@ SSH; the widget can only be checked by eye on the owner's screen.
 ```
 manifest.json     bar-widget declaration + settings schema
 backend.sh        config validation + 18s timeout wrapper around poll.py
-poll.py           all Seerr HTTP/HTTPS I/O, state caching, actions, and toasts
+poll.py           all Seerr read-only HTTP/HTTPS GET I/O, state caching, and toasts
 SeerrService.qml  process lifecycle, watchdogs, defensive sanitization, state
 Readiness.qml     thin timer shell around Readiness.js
 Readiness.js      grace-window and retry-cadence state machine
@@ -65,14 +66,10 @@ iterative pass of at most one attempt per unique endpoint (`[public, lan]` when
 sticky-public is valid, else `[lan, public]`) for `GET` requests only, so an
 unwritable `endpoint.json` can never trigger recursion or misreport `endpoint`.
 It defaults to `web_base` because the public web UI is the same Seerr and serves
-the API too. Approve/decline runs in `poll.py` against a single explicitly
-pinned origin — every invocation (from QML or the CLI) requires both the
-`endpoint` (`lan` or `public`) and 32-hex `origin_id` digest from the poll
-response, never selects a destination from current configuration or cached
-`endpoint.json` state, and never fails over or retries a `POST` on another
-configured origin. Auth failures never fail
-over — retrying a bad key against the public edge is how you get banned by your
-own rate limiter.
+the API too. All network calls in `poll.py` are strictly read-only `GET`
+requests; there are no write/POST endpoints in the plugin, and auth failures
+never fail over — retrying a bad key against the public edge is how you get
+banned by your own rate limiter.
 
 Auth is the `X-Api-Key` header, not Jellyfin's `MediaBrowser Token=` scheme.
 
@@ -137,18 +134,17 @@ popup is closed (`root.opened === false`), and fetching poster thumbnails from
 `https://image.tmdb.org` is opt-in (`showPosters`, default `false`) so
 background polls and default popup opens send zero requests to TMDB.
 
-Both the requested page size (`MAX_ITEMS = 50`) and whole-operation monotonic
-deadlines (`POLL_DEADLINE_SEC = 14.0`, `ACTION_DEADLINE_SEC = 12.0`, backed by
-OS `SIGALRM`) are enforced client-side: `poll.py` slices `results` to
-`MAX_ITEMS` before making any detail lookup or notification, enforces the single
-monotonic deadline across DNS resolution, TCP connect, TLS handshake, request
-send, response headers, response body, and `notify-send` (falling back to cached
-or `TMDB <id>` entries if detail lookups exhaust the budget), `backend.sh` wraps
-`poll.py` in `timeout --foreground -k 2 18` (emitting clean timeout JSON on exit
-124/137 or `SIGTERM`), and `SeerrService.qml` enforces the same 50-item cap on
-rendered UI rows plus 20s `pollWatchdog` and `actionWatchdog` timers (with
-`onExited` fallbacks and `refreshQueued` so a poll that finishes mid-action
-immediately runs a fresh refresh).
+Both the requested page size (`MAX_ITEMS = 50`) and the whole-operation
+monotonic deadline (`POLL_DEADLINE_SEC = 14.0`, backed by OS `SIGALRM`) are
+enforced client-side: `poll.py` slices `results` to `MAX_ITEMS` before making any
+detail lookup or notification, enforces the single monotonic deadline across DNS
+resolution, TCP connect, TLS handshake, request send, response headers, response
+body, and `notify-send` (falling back to cached or `TMDB <id>` entries if detail
+lookups exhaust the budget), `backend.sh` wraps `poll.py` in `timeout
+--foreground -k 2 18` (emitting clean timeout JSON on exit 124/137 or `SIGTERM`),
+and `SeerrService.qml` enforces the same 50-item cap on rendered UI rows plus a
+20s `pollWatchdog` timer (with an `onExited` fallback and `refreshQueued` so a
+refresh requested mid-poll runs as soon as the active poll finishes).
 
 ## Notifications
 
@@ -222,52 +218,25 @@ The `bar` object handed to a widget carries `foreground`, `urgent` and
 a widget that looks broken with nothing in the log to explain it. Both come from
 the `Color` singleton instead.
 
-## Approve / decline
+## Reviewing requests (read-only design)
 
-`backend.sh approve <id> <endpoint> <origin_id> <request_hash>` and
-`backend.sh decline <id> <endpoint> <origin_id> <request_hash>` verify the live
-request state via a pinned `GET /api/v1/request/<id>` and then POST to
-`/api/v1/request/<id>/approve|decline` inside `ACTION_DEADLINE_SEC = 12.0`
-(wrapped by `backend.sh`'s 18s `timeout` and `SeerrService.qml`'s 20s
-`actionWatchdog`), then the panel re-polls (queueing the refresh if a poll is
-already in flight).
-
-`poll.py` formats all seasons (collapsing contiguous runs of 3+ seasons into
-ranges like `S1-S5` rather than dropping entries past `MAX_ITEMS`) and computes
-a 32-hex `request_hash` SHA-256 fingerprint over canonical request
-identity/scope (`id`, `status`, `type`, `tmdbId`, `is4k`, all `seasons`,
-`requestedBy`, `updatedAt`, `profileId`, `serverId`, `rootFolder`). Because
 Seerr's `POST /api/v1/request/<id>/approve` offers no server-side conditional or
-`If-Match` revision check, inline one-click `Approve` is restricted to standard
-movie requests (`type == "movie"`, empty/absent `seasons`, and requester without
-`REQUEST_ADVANCED`): all TV requests (whose seasons requesters can edit via
-`PUT /api/v1/request/:id`), non-movie requests, and `REQUEST_ADVANCED` movie
-requests are marked `approvable: false` (disabling inline Approve in `Panel.qml`
-so reviewers click through to Seerr's native web UI) and refused pre-POST in
-`poll.py:act()` (`tv requests must be approved in Seerr`, `mutable requests
-must be approved in Seerr`, or `request must be approved in Seerr`). `Decline`
-remains permitted for all pending requests.
+`If-Match` revision check, and pending requests (both TV seasons and a movie's
+server, profile, root folder, or tags) remain mutable via
+`PUT /api/v1/request/:id` independently of the requester's permissions. Rather
+than issue unconditional state-changing requests from a bar popup, this plugin
+is strictly read-only (`GET`-only):
 
-`SeerrService.qml` attaches `endpoint`, `origin_id`, `approvable`, and
-`request_hash` to every row and passes `(id, endpoint, origin_id, request_hash)`
-to `backend.sh`. Both `poll.py`'s `act()` and `api()` require the explicit
-`endpoint` and 32-hex `origin_id` for every pinned call, and `act()`
-additionally requires a valid 32-hex `request_hash` pre-network (`missing
-request fingerprint` / `invalid request fingerprint`). On the network, `act()`
-first re-fetches `GET /api/v1/request/<id>` on the same pinned `(endpoint,
-origin_id)`, aborts before `POST` if `status != 1` or `request_fingerprint(live)
-!= request_hash` (`request changed`) or (for `approve`) if `_approval_block_reason(live)`
-is non-empty, and after `POST` verifies the returned object has no `error`,
-matching `id` and new `status` (`2`/`3`), and (on approve) matching `seasons`,
-`is4k`, and `media` identity (`approved request changed`). If the 20s
-`actionWatchdog` fires in QML, it marks the row timed out, clears `busyId`,
-stops the worker, and refreshes anyway because the server may have applied the
-action before the reply stalled.
-
-The row shows working state during the call and surfaces the error inline on
-failure. It does not optimistically remove the row — an approve that silently
-failed is worse than a slow one, because the requester is left waiting on a
-queue you believe you cleared.
+- `poll.py` only issues `GET` requests (`/api/v1/request/count`,
+  `/api/v1/request`, `/api/v1/movie/:id`, `/api/v1/tv/:id`) and formats all
+  requested seasons (`S1-S5` contiguous ranges, bounded to `MAX_SEASONS_LEN`)
+  for display in the popup and desktop notifications.
+- `backend.sh` and `poll.py` refuse write commands (`approve`, `decline`, or any
+  unrecognized argument) pre-network with `unknown command`.
+- `Panel.qml` provides no inline mutation controls: clicking a request title or
+  its **Review in Seerr** button opens that request's validated `web_url` in the
+  browser via `Qt.openUrlExternally(...)` so the decision happens inside Seerr's
+  own web UI.
 
 ## Settings schema
 
@@ -282,4 +251,5 @@ queue you believe you cleared.
 
 - Browsing non-pending requests — that is what the Seerr web UI is for.
 - Issues, users, and settings surfaces.
-- Creating requests. This approves what others ask for; it is not a discovery UI.
+- Modifying request state (`approve`, `decline`, `PUT`, or creating requests) —
+  all review and approval actions belong in Seerr's web UI.

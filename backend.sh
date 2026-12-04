@@ -7,10 +7,8 @@
 #
 #   backend.sh                    poll; print state, update seen-set, no toasts
 #   backend.sh --notify           same, and notify-send anything newly pending
-#   backend.sh approve <id> <endpoint> <origin_id> <request_hash>  approve one request
-#   backend.sh decline <id> <endpoint> <origin_id> <request_hash>  decline one request
 #
-#   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan","origin_id":"..."}
+#   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan"}
 #   {"ok":false,"error":"not configured","pending":0,"requests":[]}   and a non-zero exit
 #
 # Config: ~/.config/omarchy-seerr/config.json
@@ -121,13 +119,11 @@ PY
 [ -n "${API_KEY:-}" ] || fail "bad config"
 
 # ---- dispatch ----------------------------------------------------------------
-# Polling and the approve/decline POSTs all go through poll.py. Every action
-# requires the explicit endpoint (`lan`/`public`), 32-hex origin digest, and
-# 32-hex request state fingerprint returned by a poll (bare request IDs or
-# stale/mutated requests are refused) and never fails over to another origin.
-# Credentials travel in the environment, never in argv.
+# Polling goes strictly read-only (GET-only) through poll.py; approving and
+# declining requests happens in Seerr's web UI. Any write or unknown command
+# is refused pre-network. Credentials travel in the environment, never in argv.
 # Wrapped in GNU `timeout` (18s, kill after 2s) as an outer process backstop
-# above poll.py's 14s poll / 12s action deadlines and below QML's 20s watchdogs.
+# above poll.py's 14s poll deadline and below QML's 20s poll watchdog.
 run_py() {
   if command -v timeout >/dev/null 2>&1; then
     local child_pid="" rc=0
@@ -151,11 +147,6 @@ run_py() {
 }
 
 case "${1:-poll}" in
-  approve|decline)
-    cmd="$1"
-    shift
-    run_py "$cmd" "$@"
-    ;;
   poll)
     [ "$#" -le 1 ] || fail "unknown command"
     run_py

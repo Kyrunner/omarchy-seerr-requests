@@ -1,8 +1,7 @@
 # Seerr Requests
 
 Omarchy bar widget for the Seerr approval queue. Notifies when a request
-arrives, shows what is waiting, and approves or declines it without opening a
-browser.
+arrives, shows what is waiting, and opens each request in Seerr to review.
 
 Hidden while the queue is empty, so it costs no bar space on a quiet day.
 
@@ -30,14 +29,14 @@ Create `~/.config/omarchy-seerr/config.json`:
 Replace only the values on the right of each colon — the field names must
 stay exactly as written. Get the key from Settings → General → API Key in Seerr.
 
-`chmod 600` it — the API key can approve requests.
+`chmod 600` it — keep your Seerr API key private.
 
 | Key | Meaning |
 |-----|---------|
 | `url` | Primary API endpoint (LAN or loopback; polled all day). Must be verified `https://` for any non-loopback address — plain `http://` is permitted only for loopback (`127.0.0.0/8`, `::1`), enforced on the socket before the API key is sent. For a single public endpoint, set `url` to it and omit `public_url`. |
-| `api_key` | Seerr API key. Needs approve/decline rights. |
+| `api_key` | Seerr API key (read-only access to pending requests and media details is sufficient; the plugin never sends write requests). |
 | `web_base` | Address used only for browser links, so a click works away from home. Must be `https://` or loopback `http://` (no userinfo, query, or fragment). Defaults to `url`. |
-| `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` (non-loopback) and `public_url` enforce TLS 1.2+ with CA chain and hostname verification (install any private/LAN CA into the system trust store, e.g. `trust anchor`); environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored, redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each operation is bounded by a whole-worker deadline (`14s` for polls and `12s` for approve/decline actions in `poll.py`, `18s` `timeout` in `backend.sh`, and `20s` poll/action watchdogs in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
+| `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` (non-loopback) and `public_url` enforce TLS 1.2+ with CA chain and hostname verification (install any private/LAN CA into the system trust store, e.g. `trust anchor`); environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored, redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each poll is bounded by a whole-worker deadline (`14s` in `poll.py`, `18s` `timeout` in `backend.sh`, and `20s` poll watchdog in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
 
 With a public address, read-only polls try the LAN endpoint first and the public
 one only on failure. That order matters: this widget polls all day, and pointing
@@ -49,22 +48,10 @@ plain HTTP to private LAN IPs), automatic re-probing on another network fails
 TLS verification before sending the API key and falls back cleanly to
 `public_url`. The popup shows `remote` while on that path. A wrong API key never
 fails over: it is reported as `auth failed` from the first address that answers.
-Approve and decline POSTs never fail over across origins and never choose a
-destination from current configuration or cached state: every action (both from
-the widget and from the CLI) requires the exact `endpoint` (`lan` or `public`),
-32-hex `origin_id` digest, and 32-hex `request_hash` state fingerprint returned
-by the poll, verifies the active origin and live request state (`GET
-/api/v1/request/<id>` status, seasons, `is4k`, media, requester, `updatedAt`, and
-target server/profile) still match before sending the POST (`request changed`
-otherwise), leaves mutable requests (all TV requests — whose seasons a requester
-can edit while pending — plus non-movie requests and movie requests by users
-holding Seerr's `REQUEST_ADVANCED` permission bit) to Seerr's native web review
-flow (`approvable: false` in the widget, refused pre-POST in `poll.py` because
-Seerr's `POST /approve` has no server-side compare-and-swap precondition), and
-verifies after the POST that the returned `id`, `status` (`2` for approve, `3`
-for decline), and approved scope (`seasons`, `is4k`, `media`) match what was
-reviewed (`approved request changed` otherwise). `Decline` stays enabled
-in-widget for all request types.
+The plugin is strictly read-only (`GET`-only): because Seerr's `POST
+/api/v1/request/<id>/approve` has no server-side conditional check and pending
+requests can still be edited via `PUT` before approval, reviewing, approving,
+and declining all happen in Seerr's web UI rather than inline from the bar.
 
 Then enable it:
 
@@ -79,8 +66,7 @@ omarchy plugin enable ky.seerr-requests
 | Bar | Seerr logo with a count badge — how many need approval. Hidden at zero. |
 | Bar, red `!` | Dimmed logo, red badge: something has been wrong for 45s straight. Open the popup, it names which. |
 | Click | Open the queue |
-| ✓ / ✗ | Approve standard movie requests / decline any request, in place (TV & mutable requests approve in Seerr) |
-| Click a title | Open that request in Seerr |
+| Click title or Review button | Open that request in Seerr to review, approve, or decline |
 | Middle-click | Refresh now |
 | `r` in popup | Refresh now |
 | `Esc` | Close |
@@ -118,7 +104,7 @@ Everything here is already present on a stock Omarchy install:
 |---|---|
 | Seerr | The server this talks to. Developed against **3.4.1**. Seerr is the merged successor to Overseerr and Jellyseerr; older Jellyseerr installs should migrate first. |
 | `bash`, `timeout` | Config wrapper and outer 18s worker deadline (`timeout` from GNU coreutils; falls back to direct `exec` if absent) |
-| `python3` | All HTTP/HTTPS calls, JSON parsing, state caching, and approve/decline actions. Standard library only — nothing to `pip install`. |
+| `python3` | All read-only HTTP/HTTPS `GET` calls, JSON parsing, state caching, and notification dispatch. Standard library only — nothing to `pip install`. |
 | `libnotify` | `notify-send`, for the new-request toast. Missing it degrades to no toasts rather than breaking the poll. |
 
 The bar icon is an SVG, which needs `qt6-svg` — already a hard dependency of
@@ -140,26 +126,17 @@ config and never edits it, and it touches no other file on your system.
 directly over SSH:
 
 ```bash
-./backend.sh                                              # poll; prints the state as JSON (includes endpoint, origin_id, request_hash)
+./backend.sh                                              # poll; prints the state as JSON (includes endpoint)
 ./backend.sh --notify                                     # poll, and toast anything newly pending
-./backend.sh approve 140 lan <origin_id> <request_hash>   # approve request 140 matching that reviewed origin & state
-./backend.sh decline 140 lan <origin_id> <request_hash>   # decline request 140 matching that reviewed origin & state
 ```
 
-`approve` and `decline` require the `endpoint` (`lan` or `public`), the
-32-character hex `origin_id`, and the 32-character hex `request_hash` from the
-poll output — a bare request ID or missing fingerprint is refused pre-network
-(`missing endpoint origin` / `missing request fingerprint`), and a live request
-whose seasons, `is4k` flag, status, or target metadata changed since polling is
-aborted before `POST` (`request changed`), and mutable requests (TV requests or
-`REQUEST_ADVANCED` requester edits) are left to Seerr's web UI for approval.
-Failures are distinct on purpose — `not configured`, `bad config`,
-`unreachable`, `auth failed`, `tls verify failed`, `invalid response`, `missing
-endpoint origin`, `missing request fingerprint`, `invalid request fingerprint`,
-`endpoint changed`, `request changed`, `tv requests must be approved in Seerr`,
-`mutable requests must be approved in Seerr`, `request must be approved in Seerr`,
-`approved request changed`, `poll timed out`, `timed out`, `http 500` — because
-a dead API key or broken server must never render as an empty queue.
+Write commands (such as `approve` or `decline`) and unrecognized arguments are
+refused pre-network with `unknown command` — all request approvals and declines
+go through Seerr's web UI. Failures are distinct on purpose — `not configured`,
+`bad config`, `unreachable`, `auth failed`, `tls verify failed`,
+`invalid response`, `poll timed out`, `timed out`, `unknown command`,
+`http 500` — because a dead API key or broken server must never render as an
+empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 

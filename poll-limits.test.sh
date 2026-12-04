@@ -16,8 +16,8 @@
 #      deadline rather than stretching socket reads indefinitely.
 #   5. A hung notify-send is bounded by the remaining poll deadline and aborted
 #      after the first timeout instead of stalling the worker.
-#   6. SeerrService.qml enforces the same UI item cap + poll watchdog timer, and
-#      backend.sh uses `exec python3` so killing the worker kills poll.py directly.
+#   6. SeerrService.qml enforces the same UI item cap + poll watchdog timer,
+#      Panel.qml routes reviews to Seerr, and backend.sh/poll.py are strictly read-only.
 set -u
 
 PLUGIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -181,6 +181,7 @@ DEADLINE_OUT=$(python3 -B - "$PLUGIN" "$WORK" <<'PY'
 import contextlib, http.server, io, json, os, sys, threading, time
 
 plugin, work = sys.argv[1], sys.argv[2]
+sys.argv = ["poll.py"]
 sys.path.insert(0, plugin)
 
 
@@ -357,22 +358,20 @@ check "trickle response aborted within deadline" "True" "$(get_d trickle_bounded
 check "hung notify-send bounded by remaining poll deadline" "True" "$(get_d notify_bounded_time)"
 check "hung notify-send aborts remaining toasts after first timeout" "True" "$(get_d notify_stopped_on_timeout)"
 
-echo "QML worker watchdog and UI item cap:"
+echo "QML worker watchdog and read-only UI contract:"
 check "SeerrService.qml defines maxItems" "present" "$(grep -q 'readonly property int maxItems: 50' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml slices requests to maxItems" "present" "$(grep -q 'items.slice(0, svc.maxItems)' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml sanitizes items defensively" "present" "$(grep -q 'svc.sanitizeItems(' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml defines pollWatchdog timer" "present" "$(grep -q 'id: pollWatchdog' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
-check "SeerrService.qml defines actionWatchdog timer" "present" "$(grep -q 'id: actionWatchdog' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml stops poll on watchdog timeout" "present" "$(grep -q 'poll.running = false' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
-check "SeerrService.qml stops action on watchdog timeout" "present" "$(grep -q 'action.running = false' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml restarts pollWatchdog in refresh()" "present" "$(grep -q 'pollWatchdog.restart()' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
-check "SeerrService.qml restarts actionWatchdog in act()" "present" "$(grep -q 'actionWatchdog.restart()' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
-check "SeerrService.qml pins endpoint, origin_id, and request_hash in act()" "present" "$(grep -q 'verb, String(numId), ep, orig, reqHash' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml queues refresh when poll already running" "present" "$(grep -q 'svc.refreshQueued = true' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
-check "SeerrService.qml has onExited fallback on processes" "2" "$(grep -c 'onExited:' "$PLUGIN/SeerrService.qml")"
-check "Panel.qml guards busy/failed against id <= 0" "present" "$(grep -q 'seerr.busyId > 0 && seerr.busyId === modelData.id' "$PLUGIN/Panel.qml" && echo present || echo missing)"
-check "Panel.qml guards Approve with canApprove" "present" "$(grep -q 'enabled: seerr.busyId === 0 && row.canApprove' "$PLUGIN/Panel.qml" && echo present || echo missing)"
-check "Panel.qml guards Decline with validTarget" "present" "$(grep -q 'enabled: seerr.busyId === 0 && row.validTarget' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "SeerrService.qml has onExited fallback on poll process" "1" "$(grep -c 'onExited:' "$PLUGIN/SeerrService.qml")"
+check "SeerrService.qml removes actionWatchdog" "absent" "$(grep -q 'actionWatchdog' "$PLUGIN/SeerrService.qml" && echo present || echo absent)"
+check "SeerrService.qml removes act()/approve()/decline()" "absent" "$(grep -qE 'function (act|approve|decline)\(' "$PLUGIN/SeerrService.qml" && echo present || echo absent)"
+check "Panel.qml removes seerr.approve/seerr.decline" "absent" "$(grep -qE 'seerr\.(approve|decline)' "$PLUGIN/Panel.qml" && echo present || echo absent)"
+check "Panel.qml offers Review in Seerr button" "present" "$(grep -q 'tooltipText: "Review in Seerr"' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "poll.py removes POST and act()" "absent" "$(grep -qE 'method="POST"|def act\(' "$PLUGIN/poll.py" && echo present || echo absent)"
 check "Panel.qml guards openUrlExternally to http(s)" "present" "$(grep -q 'if (/\^https?:\\/\\//i\.test(modelData\.web_url))' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml bounds poster decode height" "present" "$(grep -q 'sourceSize.height: Style.space(138)' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml gates Repeater model on root.opened" "present" "$(grep -q 'model: root.opened ? seerr.requests : \[\]' "$PLUGIN/Panel.qml" && echo present || echo missing)"
