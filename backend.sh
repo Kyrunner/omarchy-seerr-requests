@@ -24,13 +24,14 @@ fail() { printf '{"ok":false,"error":"%s","pending":0,"requests":[]}\n' "$1"; ex
 [ -e "$CFG" ] || fail "not configured"
 [ -f "$CFG" ] && [ -r "$CFG" ] || fail "bad config"
 
-# web_base is the address for BROWSER links; url stays the API endpoint. Separating
-# them keeps polling on the fast LAN path instead of crossing the public edge, while
-# a click still opens somewhere reachable away from home. Falls back to url when unset.
+# web_base is the address for BROWSER links only; url stays the API endpoint.
+# Separating them keeps polling on the fast LAN path instead of crossing the
+# public edge, while a click still opens somewhere reachable away from home.
+# Falls back to url when unset, and never receives API requests or api_key.
 #
-# public_url is the API address tried only when url is unreachable, so the widget
-# keeps working away from home. It defaults to web_base: the public web UI is the
-# same Seerr, and it serves the API too. Set it to "" to never leave the LAN.
+# public_url is an optional, explicit API fallback tried only when url is
+# unreachable, so the widget keeps working away from home. It is disabled by
+# default (never inferred from web_base): set it explicitly to enable failover.
 #
 # One field per line, and read one at a time. A space-separated `read -r A B C`
 # collapses runs of whitespace, so an empty middle field silently shifts the rest
@@ -95,10 +96,10 @@ def read_field(key, required=False, allow_edge_newline=False):
 url = read_field("url", required=True)
 api_key = read_field("api_key", required=True, allow_edge_newline=True)
 web_base = read_field("web_base") or url
-if "public_url" in c:
-    public_url = read_field("public_url")
-else:
-    public_url = web_base
+# Require an explicit public_url before sending the administrator API key to a
+# fallback origin; web_base is strictly for browser links and never becomes an
+# API target.
+public_url = read_field("public_url")
 if public_url == url:
     public_url = ""   # the same address twice is not a fallback
 

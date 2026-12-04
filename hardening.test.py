@@ -649,6 +649,143 @@ class HardeningTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_web_base_never_becomes_api_fallback_without_explicit_public_url(self):
+        web_base_hits = []
+        api_hits = []
+
+        class WebBaseTrapHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                web_base_hits.append((self.path, self.headers.get("X-Api-Key", "")))
+                _send_json(self, 200, {"pending": 0})
+
+            def log_message(self, *args):
+                pass
+
+        class SeerrAPIHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                api_hits.append((self.path, self.headers.get("X-Api-Key", "")))
+                if self.path == "/api/v1/request/count":
+                    _send_json(self, 200, {"pending": 1})
+                elif self.path.startswith("/api/v1/request?"):
+                    _send_json(self, 200, {
+                        "results": [
+                            {
+                                "id": 11,
+                                "type": "movie",
+                                "createdAt": "2026-08-09T13:38:48.000Z",
+                                "media": {"tmdbId": 555, "mediaType": "movie"},
+                                "requestedBy": {"displayName": "requester"},
+                            }
+                        ]
+                    })
+                elif self.path == "/api/v1/movie/555":
+                    _send_json(self, 200, {"title": "Sample Film", "releaseDate": "2024-01-01"})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        web_srv, web_port = _start_tls_http_server(WebBaseTrapHandler, self._cert, self._key)
+        api_srv, api_port = _start_tls_http_server(SeerrAPIHandler, self._cert, self._key)
+        try:
+            web_origin = "https://127.0.0.1:%d" % web_port
+            api_origin = "https://127.0.0.1:%d" % api_port
+            dead_origin = "https://127.0.0.1:1"
+            cfg_path = os.path.join(self.tmp.name, "fallback_cfg.json")
+            env = dict(os.environ, OMARCHY_SEERR_CONFIG=cfg_path, XDG_STATE_HOME=self.state_home)
+
+            # 1. With url unreachable and public_url omitted / null / empty, web_base must
+            #    never be contacted or receive X-Api-Key (even with stale sticky-public state).
+            endpoint_file = os.path.join(self.state_home, "omarchy-seerr", "endpoint.json")
+            os.makedirs(os.path.dirname(endpoint_file), mode=0o700, exist_ok=True)
+            for label, extra in (
+                ("omitted", {}),
+                ("null", {"public_url": None}),
+                ("empty", {"public_url": ""}),
+            ):
+                with open(endpoint_file, "w") as f:
+                    json.dump(
+                        {
+                            "which": "public",
+                            "since": time.time(),
+                            "origin_id": poll._origin_id(web_origin),
+                        },
+                        f,
+                    )
+                cfg = {"url": dead_origin, "api_key": "admin-secret", "web_base": web_origin}
+                cfg.update(extra)
+                with open(cfg_path, "w") as f:
+                    json.dump(cfg, f)
+                proc = subprocess.run(
+                    [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 1, label)
+                res = json.loads(proc.stdout)
+                self.assertFalse(res["ok"], label)
+                self.assertEqual(res["error"], "unreachable", (label, res))
+            self.assertEqual(web_base_hits, [], "web_base must never receive API requests")
+
+            # 2. When url is reachable and public_url is unset, browser links still use
+            #    web_base while API calls go strictly to url.
+            with open(cfg_path, "w") as f:
+                json.dump(
+                    {"url": api_origin, "api_key": "admin-secret", "web_base": web_origin},
+                    f,
+                )
+            proc_lan = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_lan.returncode, 0, proc_lan.stderr)
+            res_lan = json.loads(proc_lan.stdout)
+            self.assertTrue(res_lan["ok"])
+            self.assertEqual(res_lan["endpoint"], "lan")
+            self.assertEqual(res_lan["requests"][0]["web_url"], "%s/movie/555" % web_origin)
+            self.assertEqual(web_base_hits, [])
+            self.assertTrue(any(k == "admin-secret" for _, k in api_hits))
+
+            # 3. When public_url IS explicitly configured, failover reaches public_url
+            #    while web_base remains browser-links-only and receives zero API calls.
+            api_hits.clear()
+            with open(cfg_path, "w") as f:
+                json.dump(
+                    {
+                        "url": dead_origin,
+                        "api_key": "admin-secret",
+                        "web_base": web_origin,
+                        "public_url": api_origin,
+                    },
+                    f,
+                )
+            proc_pub = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_pub.returncode, 0, proc_pub.stderr)
+            res_pub = json.loads(proc_pub.stdout)
+            self.assertTrue(res_pub["ok"])
+            self.assertEqual(res_pub["endpoint"], "public")
+            self.assertEqual(res_pub["requests"][0]["web_url"], "%s/movie/555" % web_origin)
+            self.assertEqual(web_base_hits, [])
+            self.assertTrue(any(k == "admin-secret" for _, k in api_hits))
+        finally:
+            web_srv.shutdown()
+            web_srv.server_close()
+            api_srv.shutdown()
+            api_srv.server_close()
+
     def test_load_json_hardening_and_endpoint_validation(self):
         # create=False: load_json must not create a missing state directory.
         missing_dir = os.path.join(self.tmp.name, "never_created", "omarchy-seerr")

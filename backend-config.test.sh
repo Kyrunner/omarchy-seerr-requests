@@ -240,7 +240,34 @@ else
   fail=$((fail + 1)); echo "  FAIL  endpoint.json does not record the public choice: $(cat "$ENDPOINT" 2>/dev/null)"
 fi
 rm -f "$ENDPOINT"
-run "public_url defaults to web_base" '"endpoint": "public"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"$UT\"}"
+run "public_url unset: web_base is never used as API fallback" '"error": "unreachable"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"$UT\"}"
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    unset public_url never sends the key to web_base"
+else
+  fail=$((fail + 1)); echo "  FAIL  unset public_url leaked the key to web_base: '$(cat "$WORK/seen-key.txt")'"
+fi
+rm -f "$ENDPOINT"
+run "public_url null: web_base is never used as API fallback" '"error": "unreachable"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"$UT\",\"public_url\":null}"
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    null public_url never sends the key to web_base"
+else
+  fail=$((fail + 1)); echo "  FAIL  null public_url leaked the key to web_base: '$(cat "$WORK/seen-key.txt")'"
+fi
+rm -f "$ENDPOINT"
+run "public_url empty: web_base is never used as API fallback" '"error": "unreachable"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"$UT\",\"public_url\":\"\"}"
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    empty public_url never sends the key to web_base"
+else
+  fail=$((fail + 1)); echo "  FAIL  empty public_url leaked the key to web_base: '$(cat "$WORK/seen-key.txt")'"
+fi
+mkdir -p "$(dirname "$ENDPOINT")"
+printf '{"which":"public","since":%s}\n' "$(date +%s)" > "$ENDPOINT"
+run "stale sticky public state does not fall back to web_base when public_url is unset" '"error": "unreachable"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"$UT\"}"
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    sticky public state never sends the key to web_base when public_url is unset"
+else
+  fail=$((fail + 1)); echo "  FAIL  sticky public state leaked the key to web_base: '$(cat "$WORK/seen-key.txt")'"
+fi
 rm -f "$ENDPOINT"
 run "LAN alive is reported as lan"  '"endpoint": "lan"' "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$DEAD\"}"
 run "no public_url: LAN dead is still unreachable" '"error": "unreachable"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\"}"

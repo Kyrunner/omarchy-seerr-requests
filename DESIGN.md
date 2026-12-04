@@ -52,21 +52,22 @@ verification) before `X-Api-Key` is written; plain `http://` is never permitted
 loopback address does not authenticate the listening service or tunnel.
 Environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored and proxied
 requests are refused, and configured URLs reject userinfo, query, fragment,
-control characters, and out-of-range ports. `web_base` is only used to build
-browser links (validated as `https://`), so a click lands somewhere reachable
-away from home instead of a LAN address. Falls back to `url` when unset — same
-split as the Jellyfin plugin.
+control characters, and out-of-range ports. `web_base` is strictly for browser
+links (validated as `https://`), so a click lands somewhere reachable away from
+home instead of a LAN address; it falls back to `url` when unset and never
+receives API requests or `X-Api-Key`.
 
-`public_url` is the API fallback, same design as the NZBGet and Navidrome
-plugins: read-only polls try LAN first with a short timeout and public only on
-failure, remembering the choice (and its canonical origin digest) in
-`~/.local/state/omarchy-seerr/endpoint.json` for 10 minutes so a poll away from
-home does not pay the LAN timeout every minute. Failover is a single bounded
-iterative pass of at most one attempt per unique endpoint (`[public, lan]` when
-sticky-public is valid, else `[lan, public]`) for `GET` requests only, so an
-unwritable `endpoint.json` can never trigger recursion or misreport `endpoint`.
-It defaults to `web_base` because the public web UI is the same Seerr and serves
-the API too. All network calls in `poll.py` are strictly read-only `GET`
+`public_url` is an optional, explicit API fallback, same design as the NZBGet
+and Navidrome plugins: read-only polls try LAN first with a short timeout and
+public only on failure, remembering the choice (and its canonical origin digest)
+in `~/.local/state/omarchy-seerr/endpoint.json` for 10 minutes so a poll away
+from home does not pay the LAN timeout every minute. Failover is a single
+bounded iterative pass of at most one attempt per unique endpoint (`[public,
+lan]` when sticky-public is valid, else `[lan, public]`) for `GET` requests
+only, so an unwritable `endpoint.json` can never trigger recursion or misreport
+`endpoint`. Failover requires an explicit `public_url` — omitting it (or setting
+it to `null`/`""`) disables failover and never falls back to `web_base`. All
+network calls in `poll.py` are strictly read-only `GET`
 requests; there are no write/POST endpoints in the plugin, and auth failures
 never fail over — retrying a bad key against the public edge is how you get
 banned by your own rate limiter.

@@ -15,11 +15,12 @@ follow-up detail call. That is one extra call per *pending* item, not per reques
 in the database, and resolved titles are cached by tmdbId -- a request sitting
 pending all day is resolved once rather than once per poll.
 
-Two addresses. `url` is the LAN endpoint and is always tried first; `public_url`
-is reached only when the LAN one fails, so the widget keeps working away from
-home without sending an all-day poll across the public edge while at home. This
-plugin is strictly read-only (GET-only); reviewing, approving, or declining
-requests happens in Seerr's web UI.
+Two addresses. `url` is the primary API endpoint and is always tried first;
+`public_url` is an optional, explicit API fallback reached only when `url`
+fails (never inferred from `web_base`, which is strictly for browser links), so
+the widget keeps working away from home without sending an all-day poll across
+the public edge while at home. This plugin is strictly read-only (GET-only);
+reviewing, approving, or declining requests happens in Seerr's web UI.
 """
 
 import hashlib
