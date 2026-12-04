@@ -33,21 +33,21 @@ stay exactly as written. Get the key from Settings → General → API Key in Se
 
 | Key | Meaning |
 |-----|---------|
-| `url` | Primary API endpoint (LAN or loopback; polled all day). Must be verified `https://` for any non-loopback address — plain `http://` is permitted only for loopback (`127.0.0.0/8`, `::1`), enforced on the socket before the API key is sent. For a single public endpoint, set `url` to it and omit `public_url`. |
-| `api_key` | Seerr API key (read-only access to pending requests and media details is sufficient; the plugin never sends write requests). |
-| `web_base` | Address used only for browser links, so a click works away from home. Must be `https://` or loopback `http://` (no userinfo, query, or fragment). Defaults to `url`. |
-| `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` (non-loopback) and `public_url` enforce TLS 1.2+ with CA chain and hostname verification (install any private/LAN CA into the system trust store, e.g. `trust anchor`); environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored, redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each poll is bounded by a whole-worker deadline (`14s` in `poll.py`, `18s` `timeout` in `backend.sh`, and `20s` poll watchdog in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
+| `url` | Primary API endpoint (LAN or loopback; polled all day). Must be verified `https://` for every address (including loopback) — plain `http://` is never permitted, because Seerr's API key has administrator access and a loopback address does not authenticate the listening service or tunnel. For a single public endpoint, set `url` to it and omit `public_url`. |
+| `api_key` | Seerr API key (Settings → General → API Key). Note that Seerr's API key grants administrator access on the server even though this plugin only issues read-only `GET` requests — keep `config.json` `chmod 600` and use verified `https://` for all endpoints. |
+| `web_base` | Address used only for browser links, so a click works away from home. Must be `https://` (no userinfo, query, or fragment). Defaults to `url`. |
+| `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` and `public_url` enforce TLS 1.2+ with CA chain and hostname verification before `X-Api-Key` is ever sent (install any private/LAN CA into the system trust store, e.g. `trust anchor`); environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored, redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each poll is bounded by a whole-worker deadline (`14s` in `poll.py`, `18s` `timeout` in `backend.sh`, and `20s` poll watchdog in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
 
 With a public address, read-only polls try the LAN endpoint first and the public
 one only on failure. That order matters: this widget polls all day, and pointing
 that at a public edge with a rate limiter or an IP-ban daemon is how you lock
 yourself out of your own server. After a fallback it stays on the public endpoint
 for 10 minutes, then re-probes the LAN — so coming home restores the fast path on
-its own. Because unattended non-loopback endpoints require verified HTTPS (never
-plain HTTP to private LAN IPs), automatic re-probing on another network fails
-TLS verification before sending the API key and falls back cleanly to
-`public_url`. The popup shows `remote` while on that path. A wrong API key never
-fails over: it is reported as `auth failed` from the first address that answers.
+its own. Because all endpoints require verified HTTPS (never plain HTTP, even on
+loopback), automatic re-probing on another network fails TLS verification before
+sending the API key and falls back cleanly to `public_url`. The popup shows
+`remote` while on that path. A wrong API key never fails over: it is reported as
+`auth failed` from the first address that answers.
 The plugin is strictly read-only (`GET`-only): because Seerr's `POST
 /api/v1/request/<id>/approve` has no server-side conditional check and pending
 requests can still be edited via `PUT` before approval, reviewing, approving,
@@ -104,7 +104,7 @@ Everything here is already present on a stock Omarchy install:
 |---|---|
 | Seerr | The server this talks to. Developed against **3.4.1**. Seerr is the merged successor to Overseerr and Jellyseerr; older Jellyseerr installs should migrate first. |
 | `bash`, `timeout` | Config wrapper and outer 18s worker deadline (`timeout` from GNU coreutils; falls back to direct `exec` if absent) |
-| `python3` | All read-only HTTP/HTTPS `GET` calls, JSON parsing, state caching, and notification dispatch. Standard library only — nothing to `pip install`. |
+| `python3` | All read-only verified-HTTPS `GET` calls, JSON parsing, state caching, and notification dispatch. Standard library only — nothing to `pip install`. |
 | `libnotify` | `notify-send`, for the new-request toast. Missing it degrades to no toasts rather than breaking the poll. |
 
 The bar icon is an SVG, which needs `qt6-svg` — already a hard dependency of
@@ -133,10 +133,10 @@ directly over SSH:
 Write commands (such as `approve` or `decline`) and unrecognized arguments are
 refused pre-network with `unknown command` — all request approvals and declines
 go through Seerr's web UI. Failures are distinct on purpose — `not configured`,
-`bad config`, `unreachable`, `auth failed`, `tls verify failed`,
-`invalid response`, `poll timed out`, `timed out`, `unknown command`,
-`http 500` — because a dead API key or broken server must never render as an
-empty queue.
+`bad config`, `url must be https`, `public_url must be https`, `unreachable`,
+`auth failed`, `tls verify failed`, `invalid response`, `poll timed out`,
+`timed out`, `unknown command`, `http 500` — because a dead API key or broken
+server must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 

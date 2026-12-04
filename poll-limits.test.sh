@@ -3,7 +3,7 @@
 #
 #   bash poll-limits.test.sh
 #
-# Runs against local stub HTTP servers with synthetic items only (no real Seerr,
+# Runs against local stub verified-HTTPS servers with synthetic items only (no real Seerr,
 # credentials, or media metadata). Proves:
 #   1. A server ignoring `take=50` and returning 80 items triggers at most 50
 #      detail lookups, at most 50 emitted UI items (`truncated: true`), and at
@@ -23,6 +23,12 @@ set -u
 PLUGIN="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" \
+  -addext "subjectAltName=IP:127.0.0.1" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" >/dev/null 2>&1
+export SSL_CERT_FILE="$WORK/cert.pem"
+export TEST_CERT="$WORK/cert.pem"
+export TEST_KEY="$WORK/key.pem"
 
 PASS=0
 FAIL=0
@@ -53,7 +59,7 @@ chmod 0700 "$WORK/state1" "$WORK/state1/omarchy-seerr"
 # Run a single python driver for the end-to-end oversized page tests so port
 # allocation (port 0) never collides with anything on the host.
 E2E_OUT=$(python3 - "$PLUGIN" "$WORK" <<'PY'
-import http.server, json, os, subprocess, sys, threading
+import http.server, json, os, ssl, subprocess, sys, threading
 
 plugin, work = sys.argv[1], sys.argv[2]
 detail_hits = []
@@ -99,12 +105,15 @@ class BigPageHandler(http.server.BaseHTTPRequestHandler):
 
 
 srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BigPageHandler)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(os.environ["TEST_CERT"], os.environ["TEST_KEY"])
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 port = srv.server_address[1]
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 cfg_path = os.path.join(work, "cfg1.json")
 with open(cfg_path, "w") as f:
-    json.dump({"url": "http://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
+    json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
 
 notify_log = os.path.join(work, "notify1.log")
 env = os.environ.copy()
@@ -178,7 +187,7 @@ check "under-reported /count caps detail lookups at 50" "50" "$(get_field underr
 echo "whole-poll deadline enforcement:"
 
 DEADLINE_OUT=$(python3 -B - "$PLUGIN" "$WORK" <<'PY'
-import contextlib, http.server, io, json, os, sys, threading, time
+import contextlib, http.server, io, json, os, ssl, sys, threading, time
 
 plugin, work = sys.argv[1], sys.argv[2]
 sys.argv = ["poll.py"]
@@ -231,6 +240,9 @@ class SlowDetailHandler(http.server.BaseHTTPRequestHandler):
 
 
 srv_slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SlowDetailHandler)
+tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls_ctx.load_cert_chain(os.environ["TEST_CERT"], os.environ["TEST_KEY"])
+srv_slow.socket = tls_ctx.wrap_socket(srv_slow.socket, server_side=True)
 slow_port = srv_slow.server_address[1]
 threading.Thread(target=srv_slow.serve_forever, daemon=True).start()
 
@@ -242,7 +254,7 @@ poll.STATE_DIR = os.path.join(state_a, "omarchy-seerr")
 poll.SEEN_FILE = os.path.join(poll.STATE_DIR, "seen.json")
 poll.TITLES_FILE = os.path.join(poll.STATE_DIR, "titles.json")
 poll.ENDPOINT_FILE = os.path.join(poll.STATE_DIR, "endpoint.json")
-poll.URL = "http://127.0.0.1:%d" % slow_port
+poll.URL = "https://127.0.0.1:%d" % slow_port
 poll.PUBLIC_URL = ""
 poll.API_KEY = "test-key"
 poll.WEB_BASE = poll.URL
@@ -282,10 +294,11 @@ class TrickleHandler(http.server.BaseHTTPRequestHandler):
 
 
 srv_trickle = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TrickleHandler)
+srv_trickle.socket = tls_ctx.wrap_socket(srv_trickle.socket, server_side=True)
 trickle_port = srv_trickle.server_address[1]
 threading.Thread(target=srv_trickle.serve_forever, daemon=True).start()
 
-poll.URL = "http://127.0.0.1:%d" % trickle_port
+poll.URL = "https://127.0.0.1:%d" % trickle_port
 poll.WEB_BASE = poll.URL
 poll._chosen = None
 poll.POLL_DEADLINE_SEC = 0.6
@@ -372,7 +385,7 @@ check "SeerrService.qml removes act()/approve()/decline()" "absent" "$(grep -qE 
 check "Panel.qml removes seerr.approve/seerr.decline" "absent" "$(grep -qE 'seerr\.(approve|decline)' "$PLUGIN/Panel.qml" && echo present || echo absent)"
 check "Panel.qml offers Review in Seerr button" "present" "$(grep -q 'tooltipText: "Review in Seerr"' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "poll.py removes POST and act()" "absent" "$(grep -qE 'method="POST"|def act\(' "$PLUGIN/poll.py" && echo present || echo absent)"
-check "Panel.qml guards openUrlExternally to http(s)" "present" "$(grep -q 'if (/\^https?:\\/\\//i\.test(modelData\.web_url))' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "Panel.qml guards openUrlExternally to https" "present" "$(grep -q 'if (/\^https:\\/\\//i\.test(modelData\.web_url))' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml bounds poster decode height" "present" "$(grep -q 'sourceSize.height: Style.space(138)' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml gates Repeater model on root.opened" "present" "$(grep -q 'model: root.opened ? seerr.requests : \[\]' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml gates poster Loader on opened and opt-in showPosters" "present" "$(grep -q 'active: root.opened && root.showPosters && row.validPoster' "$PLUGIN/Panel.qml" && echo present || echo missing)"

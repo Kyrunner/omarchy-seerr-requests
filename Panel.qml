@@ -245,7 +245,7 @@ Panel {
               spacing: Style.space(8)
 
               readonly property bool validWebUrl: typeof modelData.web_url === "string"
-                                                  && /^https?:\/\//i.test(modelData.web_url)
+                                                  && /^https:\/\//i.test(modelData.web_url)
               readonly property bool validPoster: typeof modelData.poster === "string"
                                                   && modelData.poster.indexOf("..") === -1
                                                   && /^https:\/\/image\.tmdb\.org\/t\/p\/w185\/[A-Za-z0-9_.-]{1,128}$/.test(modelData.poster)
@@ -297,7 +297,7 @@ Panel {
                     hoverEnabled: row.validWebUrl
                     cursorShape: row.validWebUrl ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onClicked: {
-                      if (/^https?:\/\//i.test(modelData.web_url)) {
+                      if (/^https:\/\//i.test(modelData.web_url)) {
                         Qt.openUrlExternally(modelData.web_url)
                         root.close()   // opening a browser over the panel leaves it stranded
                       }
@@ -329,7 +329,7 @@ Panel {
                 hoverColor: root.accent
                 enabled: row.validWebUrl
                 onClicked: {
-                  if (/^https?:\/\//i.test(modelData.web_url)) {
+                  if (/^https:\/\//i.test(modelData.web_url)) {
                     Qt.openUrlExternally(modelData.web_url)
                     root.close()
                   }

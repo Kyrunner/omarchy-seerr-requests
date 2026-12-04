@@ -57,7 +57,7 @@ Item {
     if (typeof val !== "string") return ""
     var s = val.trim()
     if (/[\x00-\x1f\x7f\s]/.test(s)) return ""
-    return /^https?:\/\/[^/]/i.test(s) ? s : ""
+    return /^https:\/\/[^/]/i.test(s) ? s : ""
   }
 
   function cleanEndpoint(val) {

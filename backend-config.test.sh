@@ -19,16 +19,18 @@ PORT="${SEERR_TEST_PORT:-8791}"
 GOOD_KEY="realkey-abcdef0123456789"
 export STUB_KEY="$GOOD_KEY" STUB_LOG="$WORK/seen-key.txt" STUB_PORT="$PORT"
 
-# One plain stub, three TLS stubs (trusted, untrusted rogue, and trusted-but-wrong-host),
-# and three hostile plain stubs: a redirector, the host it redirects to, and a server
-# that answers with more bytes than any real reply.
-# The trusted TLS cert is self-signed for 127.0.0.1 and bundled into SSL_CERT_FILE
-# along with a cert for other.example (testing hostname verification separately from
-# CA trust). The rogue TLS cert is omitted from SSL_CERT_FILE to test CA rejection.
+# One plain-HTTP trap stub (must never receive a request or API key), three TLS
+# stubs (trusted, untrusted rogue, and trusted-but-wrong-host), and three hostile
+# TLS stubs: a redirector, the host it redirects to, and a server that answers
+# with more bytes than any real reply.
+# The trusted TLS cert is self-signed for 127.0.0.1/localhost and bundled into
+# SSL_CERT_FILE along with a cert for other.example (testing hostname verification
+# separately from CA trust). The rogue TLS cert is omitted from SSL_CERT_FILE to
+# test CA rejection.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" \
-  -addext "subjectAltName=IP:127.0.0.1" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" >/dev/null 2>&1
+  -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" >/dev/null 2>&1
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" \
-  -addext "subjectAltName=IP:127.0.0.1" -keyout "$WORK/rogue-key.pem" -out "$WORK/rogue-cert.pem" >/dev/null 2>&1
+  -addext "subjectAltName=IP:127.0.0.1,DNS:localhost" -keyout "$WORK/rogue-key.pem" -out "$WORK/rogue-cert.pem" >/dev/null 2>&1
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=other.example" \
   -addext "subjectAltName=DNS:other.example" -keyout "$WORK/wronghost-key.pem" -out "$WORK/wronghost-cert.pem" >/dev/null 2>&1
 cat "$WORK/cert.pem" "$WORK/wronghost-cert.pem" > "$WORK/bundle.pem"
@@ -39,11 +41,11 @@ export WRONGHOST_CERT="$WORK/wronghost-cert.pem" WRONGHOST_CERTKEY="$WORK/wrongh
 TLS_PORT=$((PORT + 10)); REDIR_PORT=$((PORT + 11)); CATCH_PORT=$((PORT + 12)); BIG_PORT=$((PORT + 13))
 ROGUE_TLS_PORT=$((PORT + 14)); WRONGHOST_TLS_PORT=$((PORT + 15))
 export TLS_PORT REDIR_PORT CATCH_PORT BIG_PORT ROGUE_TLS_PORT WRONGHOST_TLS_PORT
-export CATCH_LOG="$WORK/caught-key.txt" ROGUE_LOG="$WORK/rogue-key.txt"
+export CATCH_LOG="$WORK/caught-key.txt" ROGUE_LOG="$WORK/rogue-key.txt" PLAIN_LOG="$WORK/plain-key.txt"
 
 python3 - <<'PY' &
 import http.server, json, os, ssl, threading
-KEY = os.environ["STUB_KEY"]; LOG = os.environ["STUB_LOG"]; CATCH_LOG = os.environ["CATCH_LOG"]; ROGUE_LOG = os.environ["ROGUE_LOG"]
+KEY = os.environ["STUB_KEY"]; LOG = os.environ["STUB_LOG"]; CATCH_LOG = os.environ["CATCH_LOG"]; ROGUE_LOG = os.environ["ROGUE_LOG"]; PLAIN_LOG = os.environ["PLAIN_LOG"]
 
 
 def reply(h, code, body):
@@ -72,10 +74,18 @@ class H(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class PlainTrap(H):
+    def _got(self):
+        with open(PLAIN_LOG, "w") as f:
+            f.write(self.headers.get("X-Api-Key", ""))
+        reply(self, 200, json.dumps({"pending": 0}).encode())
+    do_GET = do_POST = _got
+
+
 class Redirect(H):
     def _go(self):
         self.send_response(302)
-        self.send_header("Location", "http://127.0.0.1:%s%s" % (os.environ["CATCH_PORT"], self.path))
+        self.send_header("Location", "https://127.0.0.1:%s%s" % (os.environ["CATCH_PORT"], self.path))
         self.send_header("Content-Length", "0")
         self.end_headers()
     do_GET = do_POST = _go
@@ -93,7 +103,7 @@ class Big(H):
     def do_GET(self):
         try:
             reply(self, 200, b'{"pending": 0, "pad": "' + b"x" * (5 * 1024 * 1024) + b'"}')
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:
             pass
 
 
@@ -114,13 +124,13 @@ def serve(port, handler, cert=None, key=None):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
-serve(os.environ["STUB_PORT"], H)
+serve(os.environ["STUB_PORT"], PlainTrap)
 serve(os.environ["TLS_PORT"], H, os.environ["STUB_CERT"], os.environ["STUB_CERTKEY"])
 serve(os.environ["ROGUE_TLS_PORT"], RogueTLS, os.environ["ROGUE_CERT"], os.environ["ROGUE_CERTKEY"])
 serve(os.environ["WRONGHOST_TLS_PORT"], RogueTLS, os.environ["WRONGHOST_CERT"], os.environ["WRONGHOST_CERTKEY"])
-serve(os.environ["REDIR_PORT"], Redirect)
-serve(os.environ["CATCH_PORT"], Catch)
-serve(os.environ["BIG_PORT"], Big)
+serve(os.environ["REDIR_PORT"], Redirect, os.environ["STUB_CERT"], os.environ["STUB_CERTKEY"])
+serve(os.environ["CATCH_PORT"], Catch, os.environ["STUB_CERT"], os.environ["STUB_CERTKEY"])
+serve(os.environ["BIG_PORT"], Big, os.environ["STUB_CERT"], os.environ["STUB_CERTKEY"])
 threading.Event().wait()
 PY
 STUB_PID=$!
@@ -148,12 +158,13 @@ run() { # name, expected-substring, config-json ("" means no config file at all)
   fi
 }
 
-U="http://127.0.0.1:$PORT"
+U="https://127.0.0.1:$TLS_PORT"
+U_HTTP="http://127.0.0.1:$PORT"
 UT="https://127.0.0.1:$TLS_PORT"    # verified HTTPS endpoint
 UT_ROGUE="https://127.0.0.1:$ROGUE_TLS_PORT"
 UT_WRONGHOST="https://127.0.0.1:$WRONGHOST_TLS_PORT"
-UR="http://127.0.0.1:$REDIR_PORT"
-UB="http://127.0.0.1:$BIG_PORT"
+UR="https://127.0.0.1:$REDIR_PORT"
+UB="https://127.0.0.1:$BIG_PORT"
 
 echo "config errors are reported as config errors:"
 run "missing file"           '"error":"not configured"' ""
@@ -203,7 +214,7 @@ run "web_base absent falls back to url" '"ok": true' "{\"url\":\"$U\",\"api_key\
 run "trailing slash on url"  '"ok": true' "{\"url\":\"$U/\",\"api_key\":\"$GOOD_KEY\"}"
 
 # Nothing listens on port 1, so the LAN address fails fast and deterministically.
-DEAD="http://127.0.0.1:1"
+DEAD="https://127.0.0.1:1"
 ENDPOINT="$WORK/state/omarchy-seerr/endpoint.json"
 
 echo "read-only command enforcement:"
@@ -241,9 +252,9 @@ run "a wrong key does not fail over" '"error": "auth failed"' "{\"url\":\"$U\",\
 # travel to a public address over plain HTTP, and a reply is capped in size
 # before it is parsed.
 echo "public address safety:"
-rm -f "$ENDPOINT"
-run "an http:// public_url is refused" '"error": "public_url must be https"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$U\"}"
-if [ ! -e "$WORK/seen-key.txt" ]; then
+rm -f "$ENDPOINT" "$PLAIN_LOG"
+run "an http:// public_url is refused" '"error": "public_url must be https"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$U_HTTP\"}"
+if [ ! -e "$PLAIN_LOG" ]; then
   pass=$((pass + 1)); echo "  ok    the key was never sent to the plain-HTTP public address"
 else
   fail=$((fail + 1)); echo "  FAIL  the key reached a plain-HTTP public address"
@@ -258,38 +269,53 @@ fi
 rm -f "$ENDPOINT"
 run "an oversized response is refused" '"error": "response too large"' "{\"url\":\"$UB\",\"api_key\":\"$GOOD_KEY\"}"
 
-echo "non-loopback verified-HTTPS and loopback-only HTTP safety:"
-rm -f "$ENDPOINT"
-LOOPBACK_ERR='"error": "url must be https unless it is a loopback address"'
-run "an RFC 1918 10/8 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "an RFC 1918 172.16/12 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://172.16.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "an RFC 1918 192.168/16 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://192.168.50.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "a CGNAT 100.64/10 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://100.64.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "a link-local literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://169.254.1.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "an IPv6 ULA literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://[fc00::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "an IPv6 link-local literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://[fe80::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "a public literal IP in url over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://203.0.113.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "a non-http scheme in url is refused" "$LOOPBACK_ERR" "{\"url\":\"file:///etc/passwd\",\"api_key\":\"$GOOD_KEY\"}"
+echo "verified-HTTPS-only enforcement (plain HTTP refused including loopback):"
+rm -f "$ENDPOINT" "$PLAIN_LOG"
+HTTPS_ERR='"error": "url must be https"'
+run "loopback 127.0.0.1 over http:// is refused" "$HTTPS_ERR" "{\"url\":\"$U_HTTP\",\"api_key\":\"$GOOD_KEY\"}"
+run "loopback localhost over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://localhost:$PORT\",\"api_key\":\"$GOOD_KEY\"}"
+run "loopback 127.0.0.2 over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://127.0.0.2:$PORT\",\"api_key\":\"$GOOD_KEY\"}"
+run "loopback IPv6 ::1 over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://[::1]:$PORT\",\"api_key\":\"$GOOD_KEY\"}"
+if [ ! -e "$PLAIN_LOG" ]; then
+  pass=$((pass + 1)); echo "  ok    the key was never sent to any plain-HTTP loopback listener"
+else
+  fail=$((fail + 1)); echo "  FAIL  the key reached the plain-HTTP loopback listener: '$(cat "$PLAIN_LOG")'"
+fi
+run "an RFC 1918 10/8 literal IP over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an RFC 1918 172.16/12 literal IP over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://172.16.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an RFC 1918 192.168/16 literal IP over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://192.168.50.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "a CGNAT 100.64/10 literal IP over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://100.64.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "a link-local literal IP over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://169.254.1.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an IPv6 ULA literal IP over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://[fc00::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an IPv6 link-local literal IP over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://[fe80::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "a public literal IP in url over http:// is refused" "$HTTPS_ERR" "{\"url\":\"http://203.0.113.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "a non-http scheme in url is refused" "$HTTPS_ERR" "{\"url\":\"file:///etc/passwd\",\"api_key\":\"$GOOD_KEY\"}"
 run "url with userinfo is refused" '"error": "url must not contain credentials"' "{\"url\":\"https://user:pass@127.0.0.1:$TLS_PORT\",\"api_key\":\"$GOOD_KEY\"}"
 run "url with query is refused" '"error": "url must not contain query or fragment"' "{\"url\":\"https://127.0.0.1:$TLS_PORT?a=1\",\"api_key\":\"$GOOD_KEY\"}"
 run "url with fragment is refused" '"error": "url must not contain query or fragment"' "{\"url\":\"https://127.0.0.1:$TLS_PORT#frag\",\"api_key\":\"$GOOD_KEY\"}"
 run "url with invalid port is refused" '"error": "invalid url"' "{\"url\":\"https://127.0.0.1:99999\",\"api_key\":\"$GOOD_KEY\"}"
-run "plain-HTTP private url is refused even when public_url is set" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
+run "plain-HTTP loopback url is refused even when public_url is set" "$HTTPS_ERR" "{\"url\":\"$U_HTTP\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
 # Expired sticky public choice triggering automatic LAN re-probe must still refuse
-# a plain-HTTP private LAN URL before touching the network.
+# a plain-HTTP URL (including loopback) before touching the network.
 mkdir -p "$(dirname "$ENDPOINT")"
 printf '{"which":"public","since":0}\n' > "$ENDPOINT"
-run "LAN re-probe refuses plain-HTTP private url" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
+run "LAN re-probe refuses plain-HTTP loopback url" "$HTTPS_ERR" "{\"url\":\"$U_HTTP\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
+if [ ! -e "$PLAIN_LOG" ]; then
+  pass=$((pass + 1)); echo "  ok    LAN re-probe never sent the key over plain-HTTP loopback"
+else
+  fail=$((fail + 1)); echo "  FAIL  LAN re-probe leaked the key over plain-HTTP loopback"
+fi
 
 echo "verified HTTPS enforcement:"
-rm -f "$ENDPOINT" "$ROGUE_LOG"
+rm -f "$ENDPOINT" "$ROGUE_LOG" "$PLAIN_LOG"
 run "a verified https:// url is accepted" '"ok": true' "{\"url\":\"$UT\",\"api_key\":\"$GOOD_KEY\"}"
+run "an https:// url against a plain-HTTP listener fails TLS verification" '"error": "tls verify failed"' "{\"url\":\"https://127.0.0.1:$PORT\",\"api_key\":\"$GOOD_KEY\"}"
 run "an untrusted TLS cert is rejected" '"error": "tls verify failed"' "{\"url\":\"$UT_ROGUE\",\"api_key\":\"$GOOD_KEY\"}"
 run "a trusted cert with mismatched hostname is rejected" '"error": "tls verify failed"' "{\"url\":\"$UT_WRONGHOST\",\"api_key\":\"$GOOD_KEY\"}"
-if [ ! -e "$ROGUE_LOG" ]; then
-  pass=$((pass + 1)); echo "  ok    the key was never sent over unverified or mismatched TLS"
+if [ ! -e "$ROGUE_LOG" ] && [ ! -e "$PLAIN_LOG" ]; then
+  pass=$((pass + 1)); echo "  ok    the key was never sent over unverified, mismatched, or plain-HTTP peer"
 else
-  fail=$((fail + 1)); echo "  FAIL  the key reached an unverified TLS peer: '$(cat "$ROGUE_LOG")'"
+  fail=$((fail + 1)); echo "  FAIL  the key reached an unverified peer"
 fi
 
 # Automatic LAN re-probing when away from home: a rogue device answering HTTPS on
@@ -355,82 +381,82 @@ payload = json.loads(res.stdout)
 assert payload["ok"] is True
 assert not proxy_hits, "HTTPS_PROXY received traffic: %r" % (proxy_hits,)
 
-# Explicit proxy on Request is also refused in both HTTP and HTTPS handlers.
-for scheme, p, handler in (
-    ("http", plain_port, poll._LoopbackHTTPHandler()),
-    ("https", tls_port, poll._VerifiedHTTPSHandler()),
-):
-    req = urllib.request.Request("%s://127.0.0.1:%d/api/v1/request/count" % (scheme, p))
-    req.set_proxy("127.0.0.1:%d" % proxy_port, scheme)
-    try:
-        if scheme == "http":
-            handler.http_open(req)
-        else:
-            handler.https_open(req)
-        raise AssertionError("expected EndpointRefused for proxied %s request" % scheme)
-    except poll.EndpointRefused:
-        pass
+# Explicit proxy on HTTPS Request is refused, and plain HTTP is unconditionally refused.
+req_https = urllib.request.Request("https://127.0.0.1:%d/api/v1/request/count" % tls_port)
+req_https.set_proxy("127.0.0.1:%d" % proxy_port, "https")
+try:
+    poll._VerifiedHTTPSHandler().https_open(req_https)
+    raise AssertionError("expected EndpointRefused for proxied https request")
+except poll.EndpointRefused:
+    pass
+
+req_http = urllib.request.Request("http://127.0.0.1:%d/api/v1/request/count" % plain_port)
+try:
+    poll._RejectHTTPHandler().http_open(req_http)
+    raise AssertionError("expected EndpointRefused for plain http request")
+except poll.EndpointRefused:
+    pass
 PY
 then
-  pass=$((pass + 1)); echo "  ok    HTTPS_PROXY/HTTP_PROXY ignored and proxied requests refused"
+  pass=$((pass + 1)); echo "  ok    HTTPS_PROXY/HTTP_PROXY ignored and proxied/plain-HTTP requests refused"
 else
   fail=$((fail + 1)); echo "  FAIL  proxy refusal check failed"
 fi
 
-if SEERR_API_KEY="$GOOD_KEY" python3 - "$PLUGIN" "$PORT" "$GOOD_KEY" "$WORK/seen-key.txt" <<'PY'
-import os, socket, sys
+if SEERR_API_KEY="$GOOD_KEY" python3 -B - "$PLUGIN" "$PORT" "$GOOD_KEY" "$PLAIN_LOG" <<'PY'
+import os, socket, sys, urllib.error, urllib.request
 sys.path.insert(0, sys.argv[1])
 port = int(sys.argv[2])
 key = sys.argv[3]
-seen_log = sys.argv[4]
+plain_log = sys.argv[4]
 import poll
 
 orig = socket.getaddrinfo
 
-def expect_refused(fake_infos, label):
-    if os.path.exists(seen_log):
-        os.unlink(seen_log)
+def expect_refused(url, fake_infos, label):
+    if os.path.exists(plain_log):
+        os.unlink(plain_log)
     socket.getaddrinfo = lambda h, p, *a, **kw: fake_infos
     try:
         try:
-            poll._call("lan", "http://box.local:%d" % port, "/api/v1/request/count", 2.0)
+            poll._call("lan", url, "/api/v1/request/count", 2.0)
             raise AssertionError("%s: expected EndpointRefused" % label)
         except poll.EndpointRefused:
             pass
-        assert not os.path.exists(seen_log), "%s: key was sent!" % label
+        assert not os.path.exists(plain_log), "%s: key was sent!" % label
     finally:
         socket.getaddrinfo = orig
 
-expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))], "RFC 1918 10/8 DNS")
-expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.16.0.5", port))], "RFC 1918 172.16/12 DNS")
-expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.5", port))], "RFC 1918 192.168/16 DNS")
-expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.5", port))], "CGNAT DNS")
-expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.1.5", port))], "link-local DNS")
-expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fc00::1", port, 0, 0))], "IPv6 ULA DNS")
-expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1", port, 0, 0))], "IPv6 link-local DNS")
-expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))], "public DNS")
-expect_refused([
-    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
-    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port)),
-], "mixed loopback+private DNS")
-expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:10.0.0.5", port, 0, 0))], "ipv4-mapped private")
-expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:8.8.8.8", port, 0, 0))], "ipv4-mapped public")
-expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.0.0.0", port))], "unspecified 0.0.0.0")
+expect_refused("http://127.0.0.1:%d" % port, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))], "loopback 127.0.0.1")
+expect_refused("http://localhost:%d" % port, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))], "loopback localhost")
+expect_refused("http://box.local:%d" % port, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))], "DNS resolving to loopback")
+expect_refused("http://box.local:%d" % port, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))], "RFC 1918 10/8 DNS")
+expect_refused("http://box.local:%d" % port, [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))], "public DNS")
 
-if os.path.exists(seen_log):
-    os.unlink(seen_log)
-socket.getaddrinfo = lambda h, p, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+# Direct _OPENER calls to http:// and non-https schemes are also refused pre-wire.
+if os.path.exists(plain_log):
+    os.unlink(plain_log)
 try:
-    res = poll._call("lan", "http://box.local:%d" % port, "/api/v1/request/count", 2.0)
-    assert res == {"pending": 0}
-    assert open(seen_log).read() == key
-finally:
-    socket.getaddrinfo = orig
+    poll._OPENER.open(
+        urllib.request.Request("http://127.0.0.1:%d/api/v1/request/count" % port, headers={"X-Api-Key": key}),
+        timeout=2.0,
+    )
+    raise AssertionError("expected EndpointRefused from _OPENER on http://")
+except poll.EndpointRefused:
+    pass
+assert not os.path.exists(plain_log), "_OPENER sent key over plain http://"
+
+for bad_scheme in ("file:///etc/passwd", "ftp://127.0.0.1:%d/x" % port, "data:text/plain,hi"):
+    try:
+        poll._OPENER.open(urllib.request.Request(bad_scheme), timeout=2.0)
+        raise AssertionError("expected URLError from _OPENER on %s" % bad_scheme)
+    except urllib.error.URLError:
+        pass
 PY
 then
-  pass=$((pass + 1)); echo "  ok    connection-level DNS loopback-only boundary enforced"
+  pass=$((pass + 1)); echo "  ok    https-only opener and pre-network refusal enforced for all http/non-https URLs"
 else
-  fail=$((fail + 1)); echo "  FAIL  connection-level DNS loopback-only boundary check failed"
+  fail=$((fail + 1)); echo "  FAIL  https-only opener check failed"
 fi
 
 echo

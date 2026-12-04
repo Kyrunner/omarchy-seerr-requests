@@ -23,6 +23,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PLUGIN_DIR)
@@ -62,11 +64,60 @@ def _start_raw_tcp_server(on_conn):
     return srv, port, stop
 
 
+def _make_cert(cert_path, key_path, subj, san):
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-days", "1", "-subj", subj,
+            "-addext", "subjectAltName=%s" % san,
+            "-keyout", key_path, "-out", cert_path,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _start_tls_http_server(handler_cls, cert, key):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    sctx.load_cert_chain(cert, key)
+    srv.socket = sctx.wrap_socket(srv.socket, server_side=True)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, port
+
+
 class HardeningTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._tls_tmp = tempfile.TemporaryDirectory()
+        cls._cert = os.path.join(cls._tls_tmp.name, "cert.pem")
+        cls._key = os.path.join(cls._tls_tmp.name, "key.pem")
+        cls._rogue_cert = os.path.join(cls._tls_tmp.name, "rogue-cert.pem")
+        cls._rogue_key = os.path.join(cls._tls_tmp.name, "rogue-key.pem")
+        cls._wronghost_cert = os.path.join(cls._tls_tmp.name, "wronghost-cert.pem")
+        cls._wronghost_key = os.path.join(cls._tls_tmp.name, "wronghost-key.pem")
+        cls._bundle = os.path.join(cls._tls_tmp.name, "bundle.pem")
+        _make_cert(cls._cert, cls._key, "/CN=127.0.0.1", "IP:127.0.0.1,IP:::1,DNS:localhost")
+        _make_cert(cls._rogue_cert, cls._rogue_key, "/CN=127.0.0.1", "IP:127.0.0.1,DNS:localhost")
+        _make_cert(cls._wronghost_cert, cls._wronghost_key, "/CN=other.example", "DNS:other.example")
+        with open(cls._bundle, "wb") as out:
+            for p in (cls._cert, cls._wronghost_cert):
+                with open(p, "rb") as src:
+                    out.write(src.read())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tls_tmp.cleanup()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.state_home = os.path.join(self.tmp.name, "state")
         os.makedirs(self.state_home, mode=0o700, exist_ok=True)
+        self._old_ssl_cert_file = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = self._bundle
+        poll._TLS_CACHE = (None, None)
         self._saved = {
             "STATE_DIR": poll.STATE_DIR,
             "SEEN_FILE": poll.SEEN_FILE,
@@ -94,6 +145,11 @@ class HardeningTests(unittest.TestCase):
 
     def tearDown(self):
         poll._start_deadline(None)
+        if self._old_ssl_cert_file is None:
+            os.environ.pop("SSL_CERT_FILE", None)
+        else:
+            os.environ["SSL_CERT_FILE"] = self._old_ssl_cert_file
+        poll._TLS_CACHE = (None, None)
         for k, v in self._saved.items():
             if k == "argv":
                 sys.argv = v
@@ -130,8 +186,13 @@ class HardeningTests(unittest.TestCase):
     # ---- 1. Whole-request & whole-worker outer deadlines ---------------------
 
     def test_poll_slow_headers_deadline(self):
-        def slow_headers(conn, stop):
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(self._cert, self._key)
+
+        def slow_headers(raw_conn, stop):
+            conn = None
             try:
+                conn = sctx.wrap_socket(raw_conn, server_side=True)
                 conn.settimeout(1.0)
                 try:
                     conn.recv(4096)
@@ -147,11 +208,14 @@ class HardeningTests(unittest.TestCase):
             except OSError:
                 pass
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
+                else:
+                    raw_conn.close()
 
         srv, port, stop = _start_raw_tcp_server(slow_headers)
         try:
-            poll.URL = "http://127.0.0.1:%d" % port
+            poll.URL = "https://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
             poll.POLL_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
@@ -167,8 +231,13 @@ class HardeningTests(unittest.TestCase):
             srv.close()
 
     def test_poll_slow_body_deadline(self):
-        def slow_body(conn, stop):
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(self._cert, self._key)
+
+        def slow_body(raw_conn, stop):
+            conn = None
             try:
+                conn = sctx.wrap_socket(raw_conn, server_side=True)
                 conn.settimeout(1.0)
                 try:
                     conn.recv(4096)
@@ -188,11 +257,14 @@ class HardeningTests(unittest.TestCase):
             except OSError:
                 pass
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
+                else:
+                    raw_conn.close()
 
         srv, port, stop = _start_raw_tcp_server(slow_body)
         try:
-            poll.URL = "http://127.0.0.1:%d" % port
+            poll.URL = "https://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
             poll.POLL_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
@@ -321,7 +393,7 @@ class HardeningTests(unittest.TestCase):
     def test_backend_sh_timeout_124_137_and_sigterm_clean_json(self):
         cfg = os.path.join(self.tmp.name, "cfg.json")
         with open(cfg, "w") as f:
-            json.dump({"url": "http://127.0.0.1:1", "api_key": "k", "public_url": ""}, f)
+            json.dump({"url": "https://127.0.0.1:1", "api_key": "k", "public_url": ""}, f)
 
         # Fake timeout returning 124 and 137
         for exit_code in (124, 137):
@@ -347,18 +419,18 @@ class HardeningTests(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertEqual(payload["error"], "timed out")
 
-        # SIGTERM to backend.sh while child is waiting on a stalled socket -> clean JSON & no orphan
-        def stall_http(conn, stop_ev):
+        # SIGTERM to backend.sh while child is waiting on a stalled TLS socket -> clean JSON & no orphan
+        def stall_tls(conn, stop_ev):
             try:
                 stop_ev.wait(10.0)
             finally:
                 conn.close()
 
-        srv, port, stop = _start_raw_tcp_server(stall_http)
+        srv, port, stop = _start_raw_tcp_server(stall_tls)
         try:
             cfg2 = os.path.join(self.tmp.name, "cfg_term.json")
             with open(cfg2, "w") as f:
-                json.dump({"url": "http://127.0.0.1:%d" % port, "api_key": "k", "public_url": ""}, f)
+                json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "k", "public_url": ""}, f)
             env = os.environ.copy()
             env["OMARCHY_SEERR_CONFIG"] = cfg2
             env["XDG_STATE_HOME"] = self.state_home
@@ -380,6 +452,149 @@ class HardeningTests(unittest.TestCase):
             stop.set()
             srv.close()
 
+    def test_verified_https_only_rejects_loopback_http(self):
+        # Plain-HTTP connection/handler helpers must be completely absent.
+        self.assertFalse(hasattr(poll, "_LoopbackHTTPConnection"))
+        self.assertFalse(hasattr(poll, "_LoopbackHTTPHandler"))
+        self.assertFalse(hasattr(poll, "_LOOPBACK_NETS"))
+
+        # Raw TCP listener on loopback records any incoming connection or bytes.
+        tcp_hits = []
+
+        def trap_conn(conn, _stop):
+            try:
+                conn.settimeout(0.2)
+                data = b""
+                try:
+                    data = conn.recv(4096)
+                except OSError:
+                    pass
+                tcp_hits.append(data)
+            finally:
+                conn.close()
+
+        trap_srv, trap_port, trap_stop = _start_raw_tcp_server(trap_conn)
+        try:
+            # 1. Plain HTTP to any loopback form is rejected pre-connect (zero TCP hits).
+            for bad_url in (
+                "http://127.0.0.1:%d" % trap_port,
+                "http://localhost:%d" % trap_port,
+                "http://127.0.0.2:%d" % trap_port,
+                "http://[::1]:%d" % trap_port,
+            ):
+                poll._chosen = None
+                poll.URL = bad_url
+                poll.PUBLIC_URL = ""
+                poll.WEB_BASE = bad_url
+                code, res = self._run_main()
+                self.assertEqual(code, 1, bad_url)
+                self.assertFalse(res["ok"], bad_url)
+                self.assertEqual(res["error"], "url must be https", (bad_url, res))
+
+            # Direct _call and _OPENER.open on loopback http:// also refuse pre-connect.
+            with self.assertRaises(poll.EndpointRefused) as ctx:
+                poll._call("lan", "http://127.0.0.1:%d" % trap_port, "/api/v1/request/count", 2.0)
+            self.assertEqual(str(ctx.exception), "url must be https")
+
+            with self.assertRaises(poll.EndpointRefused) as ctx2:
+                poll._call("public", "http://127.0.0.1:%d" % trap_port, "/api/v1/request/count", 2.0)
+            self.assertEqual(str(ctx2.exception), "public_url must be https")
+
+            with self.assertRaises(poll.EndpointRefused):
+                poll._OPENER.open(
+                    urllib.request.Request(
+                        "http://127.0.0.1:%d/api/v1/request/count" % trap_port,
+                        headers={"X-Api-Key": poll.API_KEY},
+                    ),
+                    timeout=2.0,
+                )
+
+            self.assertEqual(tcp_hits, [], "plain HTTP loopback must never open a socket")
+
+            # 2. A plain-HTTP listener reached via https:// fails TLS handshake before key send.
+            plain_keys = []
+
+            class PlainHTTPHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    plain_keys.append(self.headers.get("X-Api-Key", ""))
+                    _send_json(self, 200, {"pending": 0})
+
+                def log_message(self, *args):
+                    pass
+
+            plain_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PlainHTTPHandler)
+            plain_port = plain_srv.server_address[1]
+            threading.Thread(target=plain_srv.serve_forever, daemon=True).start()
+            try:
+                poll._chosen = None
+                poll.URL = "https://127.0.0.1:%d" % plain_port
+                poll.PUBLIC_URL = ""
+                code, res = self._run_main()
+                self.assertEqual(code, 1)
+                self.assertEqual(res["error"], "tls verify failed")
+                self.assertEqual(plain_keys, [])
+            finally:
+                plain_srv.shutdown()
+                plain_srv.server_close()
+
+            # 3. Untrusted cert and wrong-hostname cert on loopback fail TLS before sending key.
+            rogue_keys = []
+
+            class RogueHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    rogue_keys.append(self.headers.get("X-Api-Key", ""))
+                    _send_json(self, 200, {"pending": 0})
+
+                def log_message(self, *args):
+                    pass
+
+            for label, cert, key in (
+                ("untrusted loopback cert", self._rogue_cert, self._rogue_key),
+                ("wrong-hostname loopback cert", self._wronghost_cert, self._wronghost_key),
+            ):
+                rsrv, rport = _start_tls_http_server(RogueHandler, cert, key)
+                try:
+                    poll._chosen = None
+                    poll.URL = "https://127.0.0.1:%d" % rport
+                    poll.PUBLIC_URL = ""
+                    code, res = self._run_main()
+                    self.assertEqual(code, 1, label)
+                    self.assertEqual(res["error"], "tls verify failed", (label, res))
+                    self.assertEqual(rogue_keys, [], label)
+                finally:
+                    rsrv.shutdown()
+                    rsrv.server_close()
+
+            # 4. Verified HTTPS on loopback (127.0.0.1 and localhost) succeeds and sends key.
+            ok_keys = []
+
+            class VerifiedHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    ok_keys.append(self.headers.get("X-Api-Key", ""))
+                    _send_json(self, 200, {"pending": 0})
+
+                def log_message(self, *args):
+                    pass
+
+            vsrv, vport = _start_tls_http_server(VerifiedHandler, self._cert, self._key)
+            try:
+                for host in ("127.0.0.1", "localhost"):
+                    ok_keys.clear()
+                    poll._chosen = None
+                    poll.URL = "https://%s:%d" % (host, vport)
+                    poll.PUBLIC_URL = ""
+                    poll.WEB_BASE = poll.URL
+                    code, res = self._run_main()
+                    self.assertEqual(code, 0, host)
+                    self.assertTrue(res["ok"], host)
+                    self.assertEqual(ok_keys, [poll.API_KEY], host)
+            finally:
+                vsrv.shutdown()
+                vsrv.server_close()
+        finally:
+            trap_stop.set()
+            trap_srv.close()
+
     # ---- 2. Non-recursive failover & hardened state I/O ----------------------
 
     def test_unwritable_endpoint_json_never_recurses_and_tracks_last_endpoint(self):
@@ -390,9 +605,7 @@ class HardeningTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OkHandler)
-        lan_port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        srv, lan_port = _start_tls_http_server(OkHandler, self._cert, self._key)
 
         ro_state = self._mkdir700("ro_state", "omarchy-seerr")
         self._set_state_dir(ro_state)
@@ -410,7 +623,7 @@ class HardeningTests(unittest.TestCase):
         poll._call = spy_call
         try:
             # Case A: sticky public dead, LAN alive, endpoint.json unwritable
-            poll.URL = "http://127.0.0.1:%d" % lan_port
+            poll.URL = "https://127.0.0.1:%d" % lan_port
             poll.PUBLIC_URL = "https://127.0.0.1:1"
             poll.WEB_BASE = poll.URL
             self.assertFalse(poll.save_json(poll.ENDPOINT_FILE, {"which": "lan"}))
@@ -424,8 +637,8 @@ class HardeningTests(unittest.TestCase):
             calls.clear()
             poll._chosen = None
             poll._LAST_ENDPOINT = None
-            poll.URL = "http://127.0.0.1:1"
-            poll.PUBLIC_URL = "https://127.0.0.1:1"
+            poll.URL = "https://127.0.0.1:1"
+            poll.PUBLIC_URL = "https://127.0.0.1:2"
             code2, res2 = self._run_main()
             self.assertEqual(code2, 1)
             self.assertFalse(res2["ok"])
@@ -553,13 +766,11 @@ class HardeningTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ReadOnlyHandler)
-        port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        srv, port = _start_tls_http_server(ReadOnlyHandler, self._cert, self._key)
         try:
             cfg = os.path.join(self.tmp.name, "ro_cfg.json")
             with open(cfg, "w") as f:
-                json.dump({"url": "http://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
+                json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
             env = dict(os.environ, OMARCHY_SEERR_CONFIG=cfg, XDG_STATE_HOME=self.state_home)
 
             # Both backend.sh and poll.py refuse write/unknown subcommands pre-network.
@@ -571,7 +782,7 @@ class HardeningTests(unittest.TestCase):
                 [sys.executable, "-B", os.path.join(PLUGIN_DIR, "poll.py"), "approve", "7"],
                 [sys.executable, "-B", os.path.join(PLUGIN_DIR, "poll.py"), "decline", "7"],
             ):
-                py_env = dict(env, SEERR_URL="http://127.0.0.1:%d" % port, SEERR_API_KEY="test-key")
+                py_env = dict(env, SEERR_URL="https://127.0.0.1:%d" % port, SEERR_API_KEY="test-key")
                 p = subprocess.run(cmd, env=py_env, capture_output=True, text=True, timeout=10)
                 self.assertEqual(p.returncode, 1, cmd)
                 res = json.loads(p.stdout)
@@ -595,15 +806,15 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(polled["endpoint"], "lan")
             self.assertNotIn("origin_id", polled)
             self.assertEqual(len(polled["requests"]), 3)
-            self.assertEqual(polled["requests"][0]["web_url"], "http://127.0.0.1:%d/movie/555" % port)
-            self.assertEqual(polled["requests"][1]["web_url"], "http://127.0.0.1:%d/tv/556" % port)
-            self.assertEqual(polled["requests"][2]["web_url"], "http://127.0.0.1:%d/requests" % port)
+            self.assertEqual(polled["requests"][0]["web_url"], "https://127.0.0.1:%d/movie/555" % port)
+            self.assertEqual(polled["requests"][1]["web_url"], "https://127.0.0.1:%d/tv/556" % port)
+            self.assertEqual(polled["requests"][2]["web_url"], "https://127.0.0.1:%d/requests" % port)
             for row in polled["requests"]:
                 self.assertNotIn("approvable", row)
                 self.assertNotIn("request_hash", row)
 
             # Season formatting stays accurate and length-bounded.
-            poll.URL = "http://127.0.0.1:%d" % port
+            poll.URL = "https://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
             for label, seasons_list, want_label in (
                 ("single season", [{"seasonNumber": 1}], "S1"),
@@ -642,11 +853,9 @@ class HardeningTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BadRespHandler)
-        port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        srv, port = _start_tls_http_server(BadRespHandler, self._cert, self._key)
         try:
-            poll.URL = "http://127.0.0.1:%d" % port
+            poll.URL = "https://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
             poll.save_json(poll.SEEN_FILE, [42])
 
@@ -728,13 +937,16 @@ class HardeningTests(unittest.TestCase):
         self.assertIn("&lt;script&gt;", body)
 
     def test_web_base_poster_fields_titles_cap_and_seen_hardening(self):
-        # _validate_web_base unit checks
+        # _validate_web_base unit checks (https:// only; plain HTTP rejected even on loopback)
         self.assertEqual(poll._validate_web_base("https://seerr.example.com/"), "https://seerr.example.com")
-        self.assertEqual(poll._validate_web_base("http://127.0.0.1:5055"), "http://127.0.0.1:5055")
-        self.assertEqual(poll._validate_web_base("http://localhost:5055"), "http://localhost:5055")
+        self.assertEqual(poll._validate_web_base("https://127.0.0.1:5055"), "https://127.0.0.1:5055")
+        self.assertEqual(poll._validate_web_base("https://localhost:5055"), "https://localhost:5055")
         for bad_wb in (
             "javascript:alert(1)",
             "file:///etc/passwd",
+            "http://127.0.0.1:5055",
+            "http://localhost:5055",
+            "http://[::1]:5055",
             "http://10.0.0.5:5055",
             "http://seerr.example.com",
             "https://user:pass@seerr.example.com",
@@ -825,15 +1037,13 @@ class HardeningTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MetaHandler)
-        port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        srv, port = _start_tls_http_server(MetaHandler, self._cert, self._key)
 
         notified_ids = []
         orig_notify = poll.notify
         poll.notify = lambda items: notified_ids.extend(it["id"] for it in items)
         try:
-            poll.URL = "http://127.0.0.1:%d" % port
+            poll.URL = "https://127.0.0.1:%d" % port
             poll.WEB_BASE = "javascript:alert(1)"
             poll.NOTIFY = True
             code, res = self._run_main()
@@ -908,7 +1118,7 @@ class HardeningTests(unittest.TestCase):
         self.assertIn('tooltipText: "Review in Seerr"', panel_src)
         self.assertIn("visible: row.validWebUrl", panel_src)
         self.assertIn("Qt.openUrlExternally(modelData.web_url)", panel_src)
-        self.assertIn("if (/^https?:\\/\\//i.test(modelData.web_url))", panel_src)
+        self.assertIn("if (/^https:\\/\\//i.test(modelData.web_url))", panel_src)
         # Posters must never be instantiated while the popup is closed and must be opt-in.
         self.assertIn("model: root.opened ? seerr.requests : []", panel_src)
         self.assertIn("active: root.opened && root.showPosters && row.validPoster", panel_src)
@@ -948,6 +1158,7 @@ assert.equal(cleanPoster("https://image.tmdb.org/t/p/w185/abc_12.jpg"), "https:/
 assert.equal(cleanPoster("https://image.tmdb.org/t/p/w185/../evil.jpg"), "");
 assert.equal(cleanPoster("https://evil.example/a.jpg"), "");
 assert.equal(cleanWebUrl("https://seerr.example/movie/1"), "https://seerr.example/movie/1");
+assert.equal(cleanWebUrl("http://127.0.0.1:5055/movie/1"), "");
 assert.equal(cleanWebUrl("javascript:alert(1)"), "");
 assert.equal(cleanWebUrl("file:///etc/passwd"), "");
 assert.equal(cleanEndpoint("lan"), "lan");

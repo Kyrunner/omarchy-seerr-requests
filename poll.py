@@ -198,27 +198,12 @@ def _step_remaining(req_deadline):
     return rem
 
 
-# Plain HTTP is permitted only for loopback (127.0.0.0/8 and ::1/128). Private
-# LAN ranges (RFC 1918, link-local, CGNAT, IPv6 ULA) are intentionally excluded:
-# an unattended poll or LAN re-probe on another network could otherwise send the
-# reusable API key in cleartext to a different device sharing that private IP.
-_LOOPBACK_NETS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("::1/128"),
-)
-
-_HTTP_LOOPBACK_MSG = "url must be https unless it is a loopback address"
-
-
-def _is_loopback_ip(addr):
-    """True when addr is a loopback IP address (127.0.0.0/8 or ::1)."""
-    try:
-        ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
-    except ValueError:
-        return False
-    if getattr(ip, "ipv4_mapped", None) is not None:
-        ip = ip.ipv4_mapped
-    return any(ip.version == net.version and ip in net for net in _LOOPBACK_NETS)
+# Verified HTTPS (TLS 1.2+ with CA chain and hostname verification) is required
+# for every Seerr API endpoint, including loopback. Seerr's X-Api-Key grants
+# administrator access and a loopback address does not authenticate the listening
+# service or tunnel, so plain HTTP is never permitted before sending the key.
+_HTTPS_REQUIRED_MSG = "url must be https"
+_PUBLIC_HTTPS_REQUIRED_MSG = "public_url must be https"
 
 
 def _is_literal_ip(host):
@@ -332,7 +317,7 @@ class _DeadlineSocket:
         return getattr(self._sock, name)
 
 
-def _connect_sock(infos, req_deadline, source_address, loopback_only=False):
+def _connect_sock(infos, req_deadline, source_address):
     last_err = None
     for af, socktype, proto, _canonname, sockaddr in infos:
         sock = None
@@ -344,8 +329,6 @@ def _connect_sock(infos, req_deadline, source_address, loopback_only=False):
             if source_address:
                 sock.bind(source_address)
             sock.connect(sockaddr)
-            if loopback_only and not _is_loopback_ip(sock.getpeername()[0]):
-                raise EndpointRefused(_HTTP_LOOPBACK_MSG)
             try:
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
@@ -370,40 +353,14 @@ def _connect_sock(infos, req_deadline, source_address, loopback_only=False):
                 sock.close()
     if last_err is not None:
         raise last_err
-    if loopback_only:
-        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
     raise OSError("could not connect")
 
 
-class _LoopbackHTTPConnection(http.client.HTTPConnection):
-    """Plain HTTP connection restricted strictly to loopback IP addresses.
-
-    Resolves the host once within the active deadline, requires every returned
-    IP to be loopback, connects directly to that verified sockaddr (eliminating
-    DNS-rebinding TOCTOU), checks getpeername() before returning, and wraps the
-    socket so sends, response headers, and response bodies all share one
-    monotonic deadline.
-    """
-
-    def connect(self):
-        if self._tunnel_host:
-            raise EndpointRefused("http proxy tunnel is not allowed")
-        base_tmo = None if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
-        req_deadline = _compute_req_deadline(base_tmo)
-        infos = _resolve_with_deadline(self.host, self.port, req_deadline)
-        if not infos or not all(_is_loopback_ip(info[4][0]) for info in infos):
-            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
-        sock = _connect_sock(infos, req_deadline, self.source_address, loopback_only=True)
-        self.sock = _DeadlineSocket(sock, req_deadline)
-
-
-class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the loopback-only boundary and no-proxy rule on plain HTTP."""
+class _RejectHTTPHandler(urllib.request.HTTPHandler):
+    """Refuse all plain HTTP requests; Seerr API keys require verified HTTPS."""
 
     def http_open(self, req):
-        if req.has_proxy() or getattr(req, "_tunnel_host", None):
-            raise EndpointRefused("http cannot use a proxy")
-        return self.do_open(_LoopbackHTTPConnection, req)
+        raise EndpointRefused(_HTTPS_REQUIRED_MSG)
 
 
 _TLS_CACHE = (None, None)
@@ -434,7 +391,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
         infos = _resolve_with_deadline(self.host, self.port, req_deadline)
         if not infos:
             raise OSError("could not resolve host")
-        sock = _connect_sock(infos, req_deadline, self.source_address, loopback_only=False)
+        sock = _connect_sock(infos, req_deadline, self.source_address)
         tls_sock = None
         try:
             tls_sock = self._context.wrap_socket(
@@ -491,12 +448,23 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(
-    urllib.request.ProxyHandler({}),
-    _LoopbackHTTPHandler,
-    _VerifiedHTTPSHandler,
-    _NoRedirects,
-)
+def _build_https_only_opener():
+    """Construct an OpenerDirector permitting only direct, verified HTTPS."""
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),
+        _RejectHTTPHandler(),
+        _VerifiedHTTPSHandler(),
+        _NoRedirects(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_OPENER = _build_https_only_opener()
 
 
 def _has_ctrl_or_space(s):
@@ -504,38 +472,26 @@ def _has_ctrl_or_space(s):
 
 
 def _validate_url(which, base):
+    https_msg = _PUBLIC_HTTPS_REQUIRED_MSG if which == "public" else _HTTPS_REQUIRED_MSG
     if not isinstance(base, str) or not base or _has_ctrl_or_space(base):
-        raise EndpointRefused(
-            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
-        )
+        raise EndpointRefused(https_msg)
     try:
         parts = urllib.parse.urlsplit(base)
         port = parts.port
     except ValueError:
         raise EndpointRefused("invalid url")
-    if parts.scheme not in ("http", "https") or not parts.hostname:
-        raise EndpointRefused(
-            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
-        )
+    if parts.scheme != "https" or not parts.hostname:
+        raise EndpointRefused(https_msg)
     if parts.username is not None or parts.password is not None:
         raise EndpointRefused("url must not contain credentials")
     if parts.query or parts.fragment:
         raise EndpointRefused("url must not contain query or fragment")
     if port is not None and not (1 <= port <= 65535):
         raise EndpointRefused("invalid url")
-    if which == "public" and parts.scheme != "https":
-        raise EndpointRefused("public_url must be https")
-    if parts.scheme == "http":
-        try:
-            ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
-        except ValueError:
-            ip = None
-        if ip is not None and not _is_loopback_ip(ip):
-            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
 
 
 def _validate_web_base(base):
-    """Return base if it is a safe https:// or loopback http:// browser URL, else ''."""
+    """Return base if it is a safe https:// browser URL, else ''."""
     if not isinstance(base, str):
         return ""
     s = base.strip().rstrip("/")
@@ -546,7 +502,7 @@ def _validate_web_base(base):
         port = parts.port
     except ValueError:
         return ""
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    if parts.scheme != "https" or not parts.hostname:
         return ""
     if parts.username is not None or parts.password is not None:
         return ""
@@ -554,10 +510,6 @@ def _validate_web_base(base):
         return ""
     if port is not None and not (1 <= port <= 65535):
         return ""
-    if parts.scheme == "http":
-        host = parts.hostname.lower()
-        if host != "localhost" and not _is_loopback_ip(host):
-            return ""
     return s
 
 
@@ -618,11 +570,12 @@ def _read_bounded(resp, timeout):
 
 
 def _call(which, base, path, timeout):
-    """Issue one read-only GET call to a validated Seerr endpoint."""
-    # Validate the configured base URL before appending API path/query: all
-    # unattended non-loopback requests require verified HTTPS, plain HTTP is
-    # allowed only for loopback, and userinfo/query/fragment/control chars on
-    # the configured base are refused before X-Api-Key is ever sent.
+    """Issue one read-only GET call to a validated HTTPS Seerr endpoint."""
+    # Validate the configured base URL before appending API path/query: every
+    # Seerr API request requires verified HTTPS (TLS 1.2+ with CA chain and
+    # hostname verification; plain HTTP is refused even on loopback), and
+    # userinfo/query/fragment/control chars on the configured base are refused
+    # before X-Api-Key is ever sent.
     _validate_url(which, base)
     url = base + path
     eff = _effective_timeout(timeout)
@@ -688,12 +641,12 @@ def _canonical_origin(base):
         port = parts.port
     except ValueError:
         return ""
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    if parts.scheme != "https" or not parts.hostname:
         return ""
     scheme = parts.scheme.lower()
     host = parts.hostname.lower()
     if port is None:
-        port = 443 if scheme == "https" else 80
+        port = 443
     if ":" in host:
         host = "[%s]" % host
     path = parts.path.rstrip("/")

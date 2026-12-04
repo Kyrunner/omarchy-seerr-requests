@@ -24,7 +24,7 @@ SSH; the widget can only be checked by eye on the owner's screen.
 ```
 manifest.json     bar-widget declaration + settings schema
 backend.sh        config validation + 18s timeout wrapper around poll.py
-poll.py           all Seerr read-only HTTP/HTTPS GET I/O, state caching, and toasts
+poll.py           all Seerr read-only verified-HTTPS GET I/O, state caching, and toasts
 SeerrService.qml  process lifecycle, watchdogs, defensive sanitization, state
 Readiness.qml     thin timer shell around Readiness.js
 Readiness.js      grace-window and retry-cadence state machine
@@ -45,17 +45,17 @@ README.md         setup and behavior
 }
 ```
 
-`url` is the primary API path used for polling. All unattended non-loopback
-endpoints require verified HTTPS (TLS 1.2+ with CA chain and hostname
-verification); plain `http://` is permitted only for loopback (`127.0.0.0/8`,
-`::1`), enforced on the socket before `X-Api-Key` is written so automatic LAN
-re-probing can never leak the API key to a different device sharing a private IP
-on another network. Environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored
-and proxied requests are refused, and configured URLs reject userinfo, query,
-fragment, control characters, and out-of-range ports. `web_base` is only used to
-build browser links (validated as `https://` or loopback `http://`), so a click
-lands somewhere reachable away from home instead of a LAN address. Falls back to
-`url` when unset — same split as the Jellyfin plugin.
+`url` is the primary API path used for polling. Every Seerr API endpoint (`url`
+and `public_url`) requires verified HTTPS (TLS 1.2+ with CA chain and hostname
+verification) before `X-Api-Key` is written; plain `http://` is never permitted
+— not even on loopback — because Seerr's API key has administrator access and a
+loopback address does not authenticate the listening service or tunnel.
+Environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored and proxied
+requests are refused, and configured URLs reject userinfo, query, fragment,
+control characters, and out-of-range ports. `web_base` is only used to build
+browser links (validated as `https://`), so a click lands somewhere reachable
+away from home instead of a LAN address. Falls back to `url` when unset — same
+split as the Jellyfin plugin.
 
 `public_url` is the API fallback, same design as the NZBGet and Navidrome
 plugins: read-only polls try LAN first with a short timeout and public only on
