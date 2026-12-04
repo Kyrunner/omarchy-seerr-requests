@@ -21,6 +21,7 @@ home without sending an all-day poll across the public edge while at home. The
 approve/decline actions live here too, so they take the same road as the poll.
 """
 
+import hashlib
 import html
 import http.client
 import io
@@ -92,6 +93,7 @@ MAX_NOTIFY_BODY_LEN = 300
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
 _POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{1,128}$")
+_ORIGIN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def die(msg):
@@ -674,11 +676,53 @@ def _call(which, base, path, method, timeout):
 # the LAN timeout should be paid at most once per poll, not once per item.
 _chosen = None
 _LAST_ENDPOINT = None
+_LAST_ORIGIN_ID = None
 
 
-def _sticky_public_valid(state, now=None):
+def _canonical_origin(base):
+    """Canonicalize a configured base URL into an origin + base-path string."""
+    if not isinstance(base, str) or not base.strip():
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(base.strip().rstrip("/"))
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    if ":" in host:
+        host = "[%s]" % host
+    path = parts.path.rstrip("/")
+    return "%s://%s:%d%s" % (scheme, host, port, path)
+
+
+def _origin_id(base):
+    """Opaque 32-hex SHA-256 digest of a configured endpoint's canonical origin."""
+    canon = _canonical_origin(base)
+    if not canon:
+        return ""
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:32]
+
+
+def _configured_endpoint(which):
+    if which == "lan":
+        return ("lan", URL, LAN_TIMEOUT) if URL else None
+    if which == "public":
+        return ("public", PUBLIC_URL, PUBLIC_TIMEOUT) if PUBLIC_URL else None
+    return None
+
+
+def _sticky_public_valid(state, now=None, expected_origin_id=None):
     if not isinstance(state, dict) or state.get("which") != "public":
         return False
+    if expected_origin_id:
+        saved_origin = state.get("origin_id")
+        if saved_origin is not None and saved_origin != expected_origin_id:
+            return False
     raw_since = state.get("since")
     if isinstance(raw_since, bool) or not isinstance(raw_since, (int, float)):
         return False
@@ -690,22 +734,51 @@ def _sticky_public_valid(state, now=None):
     return 0 <= age < PUBLIC_STICKY_SEC
 
 
-def api(path, method="GET"):
+def api(path, method="GET", endpoint=None, origin_id=None):
     """Call Seerr with a single bounded iterative pass over unique endpoints.
 
-    Tries [public, lan] when a valid sticky-public state exists, otherwise
-    [lan, public]. Each unique endpoint is attempted at most once per call, so
-    an unwritable endpoint.json can never cause recursion.
+    Read-only GET calls try [public, lan] when a valid sticky-public state
+    exists, otherwise [lan, public]. Each unique endpoint is attempted at most
+    once per call, so an unwritable endpoint.json can never cause recursion.
+
+    State-changing methods (such as POST) and explicitly pinned calls
+    (endpoint/origin_id) target one origin only and never fail over or retry
+    against another configured origin.
     """
-    global _chosen, _LAST_ENDPOINT
+    global _chosen, _LAST_ENDPOINT, _LAST_ORIGIN_ID
+    method_upper = method.upper() if isinstance(method, str) else ""
+
+    if endpoint is not None or origin_id is not None:
+        if endpoint not in ("lan", "public"):
+            raise EndpointRefused("invalid endpoint")
+        cand = _configured_endpoint(endpoint)
+        if cand is None:
+            raise EndpointRefused("endpoint not configured")
+        which, base, tmo = cand
+        actual_origin = _origin_id(base)
+        if origin_id is not None:
+            if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
+                raise EndpointRefused("invalid origin")
+            if not actual_origin or actual_origin != origin_id:
+                raise EndpointRefused("endpoint changed")
+        result = _call(which, base, path, method, tmo)
+        _chosen = (which, base, tmo)
+        _LAST_ENDPOINT = which
+        _LAST_ORIGIN_ID = actual_origin
+        return result
+
     if _chosen:
         _LAST_ENDPOINT = _chosen[0]
+        _LAST_ORIGIN_ID = _origin_id(_chosen[1])
         return _call(_chosen[0], _chosen[1], path, method, _chosen[2])
 
     state = load_json(ENDPOINT_FILE, {})
     if not isinstance(state, dict):
         state = {}
-    sticky_public = _sticky_public_valid(state) and bool(PUBLIC_URL)
+    pub_origin = _origin_id(PUBLIC_URL) if PUBLIC_URL else ""
+    sticky_public = bool(PUBLIC_URL) and _sticky_public_valid(
+        state, expected_origin_id=pub_origin or None
+    )
 
     candidates = []
     if sticky_public:
@@ -718,14 +791,37 @@ def api(path, method="GET"):
         if PUBLIC_URL and PUBLIC_URL != URL:
             candidates.append(("public", PUBLIC_URL, PUBLIC_TIMEOUT))
 
+    if not candidates:
+        raise RuntimeError("no endpoint configured")
+
+    # Never fail over or retry a non-GET request on another configured origin:
+    # after a timeout or partial failure the first origin may already have
+    # applied the change, and another origin could be a different Seerr
+    # instance where the same numeric ID refers to a different request.
+    if method_upper != "GET":
+        which, base, tmo = candidates[0]
+        result = _call(which, base, path, method, tmo)
+        _chosen = (which, base, tmo)
+        _LAST_ENDPOINT = which
+        _LAST_ORIGIN_ID = _origin_id(base)
+        return result
+
     last = None
     for which, base, tmo in candidates:
         try:
             result = _call(which, base, path, method, tmo)
             _chosen = (which, base, tmo)
             _LAST_ENDPOINT = which
-            if which != state.get("which") or which == "public":
-                save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
+            _LAST_ORIGIN_ID = _origin_id(base)
+            if (
+                which != state.get("which")
+                or which == "public"
+                or state.get("origin_id") != _LAST_ORIGIN_ID
+            ):
+                save_json(
+                    ENDPOINT_FILE,
+                    {"which": which, "since": time.time(), "origin_id": _LAST_ORIGIN_ID},
+                )
             return result
         except (AuthError, PollTimeout, EndpointRefused):
             raise      # policy, auth, or deadline failure; do not fail over
@@ -747,6 +843,15 @@ def current_endpoint():
     if isinstance(state, dict) and state.get("which") in ("lan", "public"):
         return state["which"]
     return "lan"
+
+
+def current_origin_id():
+    if _LAST_ORIGIN_ID:
+        return _LAST_ORIGIN_ID
+    if _chosen:
+        return _origin_id(_chosen[1])
+    cand = _configured_endpoint(current_endpoint())
+    return _origin_id(cand[1]) if cand else ""
 
 
 def api_or_die(path):
@@ -1074,7 +1179,7 @@ def notify(items):
         _send_notification("%d more %s need approval" % (extra, noun))
 
 
-def act(verb, req_id):
+def act(verb, req_id, endpoint=None, origin_id=None):
     """Approve or decline one request. Same JSON shape backend.sh always printed."""
     def out(obj, code):
         _disarm_alarm()
@@ -1091,11 +1196,23 @@ def act(verb, req_id):
         or int(req_id) <= 0
     ):
         out({"ok": False, "error": "bad request id"}, 1)
+    if endpoint is not None and endpoint not in ("lan", "public"):
+        out({"ok": False, "error": "invalid endpoint"}, 1)
+    if origin_id is not None:
+        if endpoint is None:
+            out({"ok": False, "error": "invalid endpoint"}, 1)
+        if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
+            out({"ok": False, "error": "invalid origin"}, 1)
 
     expected_id = int(req_id)
     _start_deadline(ACTION_DEADLINE_SEC)
     try:
-        res = api("/api/v1/request/%d/%s" % (expected_id, verb), method="POST")
+        res = api(
+            "/api/v1/request/%d/%s" % (expected_id, verb),
+            method="POST",
+            endpoint=endpoint,
+            origin_id=origin_id,
+        )
     except AuthError:
         out({"ok": False, "error": "auth failed"}, 1)
     except PollTimeout:
@@ -1122,33 +1239,39 @@ def act(verb, req_id):
     if res.get("error"):
         err_msg = _sanitize_text(str(res.get("error")), 120) or "failed"
         out({"ok": False, "error": err_msg}, 1)
-    if "id" in res:
-        got_id = res.get("id")
-        if isinstance(got_id, bool) or not isinstance(got_id, int) or got_id != expected_id:
-            out({"ok": False, "error": "invalid response"}, 1)
-    if "status" in res:
-        got_status = res.get("status")
-        expected_status = 2 if verb == "approve" else 3
-        if (
-            isinstance(got_status, bool)
-            or not isinstance(got_status, int)
-            or got_status == 1
-            or got_status != expected_status
-        ):
-            out({"ok": False, "error": "invalid response"}, 1)
+    got_id = res.get("id")
+    if isinstance(got_id, bool) or not isinstance(got_id, int) or got_id != expected_id:
+        out({"ok": False, "error": "invalid response"}, 1)
+    got_status = res.get("status")
+    expected_status = 2 if verb == "approve" else 3
+    if (
+        isinstance(got_status, bool)
+        or not isinstance(got_status, int)
+        or got_status != expected_status
+    ):
+        out({"ok": False, "error": "invalid response"}, 1)
 
     out({"ok": True, "id": expected_id, "action": verb}, 0)
 
 
 def main():
-    global _LAST_ENDPOINT
+    global _LAST_ENDPOINT, _LAST_ORIGIN_ID
     if not URL or not API_KEY:
         die("not configured")
 
     _LAST_ENDPOINT = None
+    _LAST_ORIGIN_ID = None
 
     if len(sys.argv) > 1 and sys.argv[1] in ("approve", "decline"):
-        act(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "")
+        if len(sys.argv) > 5:
+            print(json.dumps({"ok": False, "error": "unknown command"}, separators=(",", ":")))
+            sys.exit(1)
+        act(
+            sys.argv[1],
+            sys.argv[2] if len(sys.argv) > 2 else "",
+            sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "" else None,
+            sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] != "" else None,
+        )
 
     _start_deadline(POLL_DEADLINE_SEC)
     try:
@@ -1166,7 +1289,8 @@ def main():
             save_json(SEEN_FILE, [])
             _disarm_alarm()
             print(json.dumps({"ok": True, "pending": 0, "requests": [], "truncated": False,
-                              "endpoint": current_endpoint()}))
+                              "endpoint": current_endpoint(),
+                              "origin_id": current_origin_id()}))
             return
 
         data = api_or_die("/api/v1/request?filter=pending&sort=added&take=%d" % MAX_ITEMS)
@@ -1261,6 +1385,7 @@ def main():
             "requests": out,
             "truncated": pending > len(out) or over_limit,
             "endpoint": current_endpoint(),
+            "origin_id": current_origin_id(),
         }))
     except PollTimeout:
         die("poll timed out")

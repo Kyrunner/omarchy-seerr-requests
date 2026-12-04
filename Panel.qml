@@ -259,6 +259,10 @@ Panel {
                                               && isFinite(modelData.id)
                                               && Math.floor(modelData.id) === modelData.id
                                               && modelData.id > 0
+              readonly property bool validTarget: validId
+                                                  && (modelData.endpoint === "lan" || modelData.endpoint === "public")
+                                                  && typeof modelData.origin_id === "string"
+                                                  && /^[0-9a-f]{32}$/.test(modelData.origin_id)
               readonly property bool busy: validId && seerr.busyId > 0 && seerr.busyId === modelData.id
               readonly property bool failed: validId && seerr.failedId > 0 && seerr.failedId === modelData.id
               readonly property bool validWebUrl: typeof modelData.web_url === "string"
@@ -344,8 +348,8 @@ Panel {
                 tooltipText: "Approve"
                 foreground: root.dim
                 hoverColor: root.accent
-                enabled: seerr.busyId === 0 && row.validId
-                onClicked: seerr.approve(modelData.id)
+                enabled: seerr.busyId === 0 && row.validTarget
+                onClicked: seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id)
               }
 
               PanelActionButton {
@@ -354,8 +358,8 @@ Panel {
                 tooltipText: "Decline"
                 foreground: root.dim
                 hoverColor: root.urgent
-                enabled: seerr.busyId === 0 && row.validId
-                onClicked: seerr.decline(modelData.id)
+                enabled: seerr.busyId === 0 && row.validTarget
+                onClicked: seerr.decline(modelData.id, modelData.endpoint, modelData.origin_id)
               }
             }
           }

@@ -83,6 +83,7 @@ class HardeningTests(unittest.TestCase):
             "PUBLIC_TIMEOUT": poll.PUBLIC_TIMEOUT,
             "_chosen": poll._chosen,
             "_LAST_ENDPOINT": poll._LAST_ENDPOINT,
+            "_LAST_ORIGIN_ID": poll._LAST_ORIGIN_ID,
             "argv": list(sys.argv),
         }
         self._set_state_dir(os.path.join(self.state_home, "omarchy-seerr"))
@@ -91,6 +92,7 @@ class HardeningTests(unittest.TestCase):
         poll.NOTIFY = False
         poll._chosen = None
         poll._LAST_ENDPOINT = None
+        poll._LAST_ORIGIN_ID = None
         poll._start_deadline(None)
 
     def tearDown(self):
@@ -116,12 +118,12 @@ class HardeningTests(unittest.TestCase):
             os.chmod(cur, 0o700)
         return cur
 
-    def _run_act(self, verb, req_id):
+    def _run_act(self, verb, req_id, endpoint=None, origin_id=None):
         buf = io.StringIO()
         code = 0
         try:
             with contextlib.redirect_stdout(buf):
-                poll.act(verb, req_id)
+                poll.act(verb, req_id, endpoint=endpoint, origin_id=origin_id)
         except SystemExit as e:
             code = e.code
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
@@ -529,11 +531,18 @@ class HardeningTests(unittest.TestCase):
                 (b"not-json", "invalid response"),
                 (b"\xff\xfe", "invalid response"),
                 (b"[]", "invalid response"),
+                (json.dumps({"ok": True}).encode(), "invalid response"),
+                (json.dumps({"message": "done"}).encode(), "invalid response"),
+                (json.dumps({"id": 7}).encode(), "invalid response"),
+                (json.dumps({"status": 2}).encode(), "invalid response"),
                 (json.dumps({"error": "already handled"}).encode(), "already handled"),
                 (json.dumps({"id": 7, "status": 1}).encode(), "invalid response"),
                 (json.dumps({"id": 7, "status": 3}).encode(), "invalid response"),
                 (json.dumps({"id": 99, "status": 2}).encode(), "invalid response"),
                 (json.dumps({"id": True, "status": 2}).encode(), "invalid response"),
+                (json.dumps({"id": 7, "status": True}).encode(), "invalid response"),
+                (json.dumps({"id": "7", "status": 2}).encode(), "invalid response"),
+                (json.dumps({"id": 7, "status": "2"}).encode(), "invalid response"),
             ]
             for raw, want_err in bad_bodies:
                 reply_spec["raw"] = raw
@@ -542,6 +551,21 @@ class HardeningTests(unittest.TestCase):
                 self.assertEqual(code, 1, raw)
                 self.assertFalse(res["ok"], raw)
                 self.assertEqual(res["error"], want_err, raw)
+
+            # Decline must also require both matching id and status 3.
+            for raw in (
+                json.dumps({"ok": True}).encode(),
+                json.dumps({"id": 7}).encode(),
+                json.dumps({"status": 3}).encode(),
+                json.dumps({"id": 7, "status": 1}).encode(),
+                json.dumps({"id": 7, "status": 2}).encode(),
+            ):
+                reply_spec["raw"] = raw
+                poll._chosen = None
+                code, res = self._run_act("decline", "7")
+                self.assertEqual(code, 1, raw)
+                self.assertFalse(res["ok"], raw)
+                self.assertEqual(res["error"], "invalid response", raw)
 
             # Valid approve (status 2) and decline (status 3)
             reply_spec["raw"] = json.dumps({"id": 7, "status": 2}).encode()
@@ -556,6 +580,224 @@ class HardeningTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_action_pinned_origin_and_no_post_failover(self):
+        cert = os.path.join(self.tmp.name, "pub_cert.pem")
+        key = os.path.join(self.tmp.name, "pub_key.pem")
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-days", "1", "-subj", "/CN=127.0.0.1",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", key, "-out", cert,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        lan_mode = {"mode": "drop"}
+        pub_mode = {"mode": "ok"}
+        lan_posts = []
+        pub_posts = []
+
+        class LanHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                _send_json(self, 200, {"pending": 0})
+
+            def do_POST(self):
+                lan_posts.append(self.path)
+                m = lan_mode["mode"]
+                if m == "drop":
+                    self.connection.close()
+                elif m == "500":
+                    _send_json(self, 500, {"error": "boom"})
+                elif m == "timeout":
+                    time.sleep(1.5)
+                else:
+                    _send_json(self, 200, {"id": 7, "status": 2})
+
+            def log_message(self, *args):
+                pass
+
+        class PubHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v1/request/count":
+                    _send_json(self, 200, {"pending": 0})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                pub_posts.append(self.path)
+                m = pub_mode["mode"]
+                if m == "drop":
+                    self.connection.close()
+                elif m == "500":
+                    _send_json(self, 500, {"error": "boom"})
+                else:
+                    status = 3 if self.path.endswith("/decline") else 2
+                    _send_json(self, 200, {"id": 7, "status": status})
+
+            def log_message(self, *args):
+                pass
+
+        lan_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LanHandler)
+        lan_port = lan_srv.server_address[1]
+        threading.Thread(target=lan_srv.serve_forever, daemon=True).start()
+
+        pub_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PubHandler)
+        pub_port = pub_srv.server_address[1]
+        sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        sctx.load_cert_chain(cert, key)
+        pub_srv.socket = sctx.wrap_socket(pub_srv.socket, server_side=True)
+        threading.Thread(target=pub_srv.serve_forever, daemon=True).start()
+
+        old_ssl_cert = os.environ.get("SSL_CERT_FILE")
+        os.environ["SSL_CERT_FILE"] = cert
+        try:
+            poll.URL = "http://127.0.0.1:%d" % lan_port
+            poll.PUBLIC_URL = "https://127.0.0.1:%d" % pub_port
+            poll.WEB_BASE = poll.PUBLIC_URL
+            lan_orig = poll._origin_id(poll.URL)
+            pub_orig = poll._origin_id(poll.PUBLIC_URL)
+            self.assertNotEqual(lan_orig, pub_orig)
+            self.assertRegex(lan_orig, r"^[0-9a-f]{32}$")
+            self.assertRegex(pub_orig, r"^[0-9a-f]{32}$")
+
+            # 1. Uncertain LAN failures (connection drop, HTTP 500, timeout) must NEVER
+            # retry the POST on PUBLIC_URL (both unpinned and pinned).
+            for fail_mode in ("drop", "500", "timeout"):
+                lan_mode["mode"] = fail_mode
+                poll.ACTION_DEADLINE_SEC = 0.45 if fail_mode == "timeout" else 5.0
+                poll.LAN_TIMEOUT = 0.45 if fail_mode == "timeout" else 2.5
+                for ep_arg, orig_arg in ((None, None), ("lan", lan_orig)):
+                    lan_posts.clear()
+                    pub_posts.clear()
+                    poll._chosen = None
+                    code, res = self._run_act("approve", "7", endpoint=ep_arg, origin_id=orig_arg)
+                    self.assertEqual(code, 1, (fail_mode, ep_arg))
+                    self.assertFalse(res["ok"], (fail_mode, ep_arg))
+                    self.assertEqual(len(lan_posts), 1, (fail_mode, ep_arg))
+                    self.assertEqual(pub_posts, [], "POST must not fail over to public on %s" % fail_mode)
+
+            # 2. Uncertain PUBLIC failures when sticky_public is active must NEVER fail over to LAN.
+            poll.ACTION_DEADLINE_SEC = 5.0
+            poll.LAN_TIMEOUT = 2.5
+            lan_mode["mode"] = "ok"
+            poll.save_json(
+                poll.ENDPOINT_FILE,
+                {"which": "public", "since": time.time(), "origin_id": pub_orig},
+            )
+            for fail_mode in ("drop", "500"):
+                pub_mode["mode"] = fail_mode
+                for ep_arg, orig_arg in ((None, None), ("public", pub_orig)):
+                    lan_posts.clear()
+                    pub_posts.clear()
+                    poll._chosen = None
+                    code, res = self._run_act("approve", "7", endpoint=ep_arg, origin_id=orig_arg)
+                    self.assertEqual(code, 1, (fail_mode, ep_arg))
+                    self.assertFalse(res["ok"], (fail_mode, ep_arg))
+                    self.assertEqual(len(pub_posts), 1, (fail_mode, ep_arg))
+                    self.assertEqual(lan_posts, [], "POST must not fail over to lan on %s" % fail_mode)
+
+            # 3. Pinned public action targets public even after sticky_public expires.
+            pub_mode["mode"] = "ok"
+            poll.save_json(poll.ENDPOINT_FILE, {})
+            lan_posts.clear()
+            pub_posts.clear()
+            poll._chosen = None
+            code, res = self._run_act("decline", "7", endpoint="public", origin_id=pub_orig)
+            self.assertEqual(code, 0)
+            self.assertEqual(res, {"ok": True, "id": 7, "action": "decline"})
+            self.assertEqual(lan_posts, [])
+            self.assertEqual(pub_posts, ["/api/v1/request/7/decline"])
+
+            # 4. Origin mismatch or invalid endpoint/origin fails pre-network.
+            lan_posts.clear()
+            pub_posts.clear()
+            for ep_arg, orig_arg, want_err in (
+                ("lan", pub_orig, "endpoint changed"),
+                ("public", lan_orig, "endpoint changed"),
+                ("bogus", lan_orig, "invalid endpoint"),
+                (None, lan_orig, "invalid endpoint"),
+                ("lan", "not-a-hex-digest", "invalid origin"),
+            ):
+                poll._chosen = None
+                code, res = self._run_act("approve", "7", endpoint=ep_arg, origin_id=orig_arg)
+                self.assertEqual(code, 1, (ep_arg, orig_arg))
+                self.assertEqual(res["error"], want_err, (ep_arg, orig_arg))
+            self.assertEqual(lan_posts, [])
+            self.assertEqual(pub_posts, [])
+
+            # 5. Stale origin_id in endpoint.json invalidates sticky_public.
+            now = 10000.0
+            self.assertTrue(
+                poll._sticky_public_valid(
+                    {"which": "public", "since": now - 5, "origin_id": pub_orig},
+                    now=now,
+                    expected_origin_id=pub_orig,
+                )
+            )
+            self.assertFalse(
+                poll._sticky_public_valid(
+                    {"which": "public", "since": now - 5, "origin_id": lan_orig},
+                    now=now,
+                    expected_origin_id=pub_orig,
+                )
+            )
+
+            # 6. End-to-end poll emits endpoint + origin_id, accepted by backend.sh action.
+            cfg = os.path.join(self.tmp.name, "e2e_pin.json")
+            with open(cfg, "w") as f:
+                json.dump(
+                    {
+                        "url": "http://127.0.0.1:1",
+                        "public_url": poll.PUBLIC_URL,
+                        "api_key": "test-api-key",
+                    },
+                    f,
+                )
+            env = os.environ.copy()
+            env["OMARCHY_SEERR_CONFIG"] = cfg
+            env["XDG_STATE_HOME"] = self.state_home
+            env["SSL_CERT_FILE"] = cert
+            p_poll = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_poll.returncode, 0, p_poll.stderr)
+            poll_json = json.loads(p_poll.stdout)
+            self.assertEqual(poll_json["endpoint"], "public")
+            self.assertEqual(poll_json["origin_id"], pub_orig)
+
+            p_act = subprocess.run(
+                [
+                    os.path.join(PLUGIN_DIR, "backend.sh"),
+                    "approve",
+                    "7",
+                    poll_json["endpoint"],
+                    poll_json["origin_id"],
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_act.returncode, 0, p_act.stdout + p_act.stderr)
+            self.assertEqual(json.loads(p_act.stdout), {"ok": True, "id": 7, "action": "approve"})
+        finally:
+            if old_ssl_cert is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = old_ssl_cert
+            lan_srv.shutdown()
+            lan_srv.server_close()
+            pub_srv.shutdown()
+            pub_srv.server_close()
 
     def test_invalid_count_or_request_never_masquerades_as_empty(self):
         mode = {"count": b"{}", "req": b"{}"}
@@ -831,6 +1073,22 @@ class HardeningTests(unittest.TestCase):
         ):
             self.assertIn(token, aw_body)
 
+        # Verify act() passes pinned endpoint and origin_id to backend.sh and refuses when absent.
+        m_act = re.search(r"function act\([\s\S]*?\n  \}", svc_src)
+        self.assertIsNotNone(m_act)
+        act_body = m_act.group(0)
+        for token in (
+            '["bash", pluginDir + "/backend.sh", verb, String(numId), ep, orig]',
+            "if (!ep || !orig)",
+        ):
+            self.assertIn(token, act_body)
+
+        with open(os.path.join(PLUGIN_DIR, "Panel.qml")) as f:
+            panel_src = f.read()
+        self.assertIn("seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id)", panel_src)
+        self.assertIn("seerr.decline(modelData.id, modelData.endpoint, modelData.origin_id)", panel_src)
+        self.assertIn("enabled: seerr.busyId === 0 && row.validTarget", panel_src)
+
         # Execute SeerrService.qml's JS helper functions under Node to verify exact runtime behavior.
         fn_block = re.search(
             r"(function cleanText\([\s\S]*?function sanitizeItems\([\s\S]*?\n  \})",
@@ -847,6 +1105,13 @@ assert.equal(cleanPoster("https://evil.example/a.jpg"), "");
 assert.equal(cleanWebUrl("https://seerr.example/movie/1"), "https://seerr.example/movie/1");
 assert.equal(cleanWebUrl("javascript:alert(1)"), "");
 assert.equal(cleanWebUrl("file:///etc/passwd"), "");
+assert.equal(cleanEndpoint("lan"), "lan");
+assert.equal(cleanEndpoint("public"), "public");
+assert.equal(cleanEndpoint("other"), "");
+const validOrig = "0123456789abcdef0123456789abcdef";
+assert.equal(cleanOriginId(validOrig), validOrig);
+assert.equal(cleanOriginId("not-hex"), "");
+assert.equal(cleanOriginId("0123456789ABCDEF0123456789ABCDEF"), "");
 const items = sanitizeItems([
   { id: 0, title: "zero" },
   { id: -1, title: "neg" },
@@ -862,7 +1127,7 @@ const items = sanitizeItems([
     created_at: "C".repeat(60),
     web_url: "javascript:void(0)"
   }
-]);
+], "public", validOrig);
 assert.equal(items.length, 1);
 assert.equal(items[0].id, 5);
 assert.equal(items[0].type, "movie");
@@ -873,6 +1138,11 @@ assert.equal(items[0].seasons.length, 80);
 assert.equal(items[0].requested_by.length, 100);
 assert.equal(items[0].created_at.length, 40);
 assert.equal(items[0].web_url, "");
+assert.equal(items[0].endpoint, "public");
+assert.equal(items[0].origin_id, validOrig);
+const badItems = sanitizeItems([{ id: 6, title: "ok" }], "bogus", "short");
+assert.equal(badItems[0].endpoint, "");
+assert.equal(badItems[0].origin_id, "");
 """
         )
         res = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, timeout=5)

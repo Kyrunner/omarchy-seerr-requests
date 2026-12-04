@@ -7,10 +7,10 @@
 #
 #   backend.sh                    poll; print state, update seen-set, no toasts
 #   backend.sh --notify           same, and notify-send anything newly pending
-#   backend.sh approve <id>       approve one request
-#   backend.sh decline <id>       decline one request
+#   backend.sh approve <id> [endpoint [origin_id]]  approve one request
+#   backend.sh decline <id> [endpoint [origin_id]]  decline one request
 #
-#   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan"}
+#   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan","origin_id":"..."}
 #   {"ok":false,"error":"not configured","pending":0,"requests":[]}   and a non-zero exit
 #
 # Config: ~/.config/omarchy-seerr/config.json
@@ -121,9 +121,10 @@ PY
 [ -n "${API_KEY:-}" ] || fail "bad config"
 
 # ---- dispatch ----------------------------------------------------------------
-# Polling and the approve/decline POSTs all go through poll.py, so an action
-# taken away from home follows the same LAN-then-public choice as the poll that
-# showed the request. Credentials travel in the environment, never in argv.
+# Polling and the approve/decline POSTs all go through poll.py. Actions target
+# a single origin (pinned to the endpoint and origin digest that served the
+# displayed queue when invoked from QML) and never fail over to another origin.
+# Credentials travel in the environment, never in argv.
 # Wrapped in GNU `timeout` (18s, kill after 2s) as an outer process backstop
 # above poll.py's 14s poll / 12s action deadlines and below QML's 20s watchdogs.
 run_py() {
@@ -149,8 +150,18 @@ run_py() {
 }
 
 case "${1:-poll}" in
-  approve|decline) run_py "$1" "${2:-}" ;;
-  poll) run_py ;;
-  --notify) NOTIFY=1 run_py ;;
+  approve|decline)
+    cmd="$1"
+    shift
+    run_py "$cmd" "$@"
+    ;;
+  poll)
+    [ "$#" -le 1 ] || fail "unknown command"
+    run_py
+    ;;
+  --notify)
+    [ "$#" -eq 1 ] || fail "unknown command"
+    NOTIFY=1 run_py
+    ;;
   *) fail "unknown command" ;;
 esac

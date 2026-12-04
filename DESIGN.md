@@ -57,16 +57,19 @@ lands somewhere reachable away from home instead of a LAN address. Falls back to
 `url` when unset — same split as the Jellyfin plugin.
 
 `public_url` is the API fallback, same design as the NZBGet and Navidrome
-plugins: LAN first with a short timeout, public only on failure, the choice
-remembered in `~/.local/state/omarchy-seerr/endpoint.json` for 10 minutes so a
-poll away from home does not pay the LAN timeout every minute. Failover is a
-single bounded iterative pass of at most one attempt per unique endpoint
-(`[public, lan]` when sticky-public is valid, else `[lan, public]`), so an
+plugins: read-only polls try LAN first with a short timeout and public only on
+failure, remembering the choice (and its canonical origin digest) in
+`~/.local/state/omarchy-seerr/endpoint.json` for 10 minutes so a poll away from
+home does not pay the LAN timeout every minute. Failover is a single bounded
+iterative pass of at most one attempt per unique endpoint (`[public, lan]` when
+sticky-public is valid, else `[lan, public]`) for `GET` requests only, so an
 unwritable `endpoint.json` can never trigger recursion or misreport `endpoint`.
 It defaults to `web_base` because the public web UI is the same Seerr and serves
-the API too. Approve/decline runs in `poll.py` so an action takes the same road
-as the poll that showed the request. Auth failures never fail over — retrying a
-bad key against the public edge is how you get banned by your own rate limiter.
+the API too. Approve/decline runs in `poll.py` against a single pinned origin
+(the endpoint and origin digest that served the displayed row) and never fails
+over or retries a `POST` on another configured origin. Auth failures never fail
+over — retrying a bad key against the public edge is how you get banned by your
+own rate limiter.
 
 Auth is the `X-Api-Key` header, not Jellyfin's `MediaBrowser Token=` scheme.
 
@@ -214,18 +217,25 @@ the `Color` singleton instead.
 
 ## Approve / decline
 
-`backend.sh approve <id>` and `backend.sh decline <id>` POST to
+`backend.sh approve <id> [endpoint [origin_id]]` and
+`backend.sh decline <id> [endpoint [origin_id]]` POST to
 `/api/v1/request/<id>/approve|decline` inside `ACTION_DEADLINE_SEC = 12.0`
 (wrapped by `backend.sh`'s 18s `timeout` and `SeerrService.qml`'s 20s
 `actionWatchdog`), then the panel re-polls (queueing the refresh if a poll is
 already in flight).
 
-`poll.py` requires a positive ASCII decimal request ID and verifies the POST
-response is a non-empty JSON object with no `error`, matching `id` when present,
-and status `2` (approve) / `3` (decline) rather than `1` when present. If the
-20s `actionWatchdog` fires in QML, it marks the row timed out, clears `busyId`,
-stops the worker, and refreshes anyway because the server may have applied the
-action before the reply stalled.
+`SeerrService.qml` attaches the polling `endpoint` (`lan` or `public`) and
+32-hex canonical `origin_id` digest to every displayed row and passes both to
+`backend.sh` on approve/decline. `poll.py` verifies the pinned endpoint and
+origin digest match the active configuration before touching the network, sends
+the `POST` to that single origin only (never failing over or retrying across
+configured origins on any error or uncertain result, even on unpinned CLI calls),
+requires a positive ASCII decimal request ID, and requires the POST response to
+be a JSON object with no `error`, the exact expected integer `id`, and the exact
+expected integer `status` (`2` for approve, `3` for decline) before reporting
+success. If the 20s `actionWatchdog` fires in QML, it marks the row timed out,
+clears `busyId`, stops the worker, and refreshes anyway because the server may
+have applied the action before the reply stalled.
 
 The row shows working state during the call and surfaces the error inline on
 failure. It does not optimistically remove the row — an approve that silently

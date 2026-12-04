@@ -39,16 +39,20 @@ stay exactly as written. Get the key from Settings → General → API Key in Se
 | `web_base` | Address used only for browser links, so a click works away from home. Must be `https://` or loopback `http://` (no userinfo, query, or fragment). Defaults to `url`. |
 | `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` (non-loopback) and `public_url` enforce TLS 1.2+ with CA chain and hostname verification (install any private/LAN CA into the system trust store, e.g. `trust anchor`); environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored, redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each operation is bounded by a whole-worker deadline (`14s` for polls and `12s` for approve/decline actions in `poll.py`, `18s` `timeout` in `backend.sh`, and `20s` poll/action watchdogs in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
 
-With a public address, the LAN one is tried first and the public one only on
-failure. That order matters: this widget polls all day, and pointing that at a
-public edge with a rate limiter or an IP-ban daemon is how you lock yourself out
-of your own server. After a fallback it stays on the public endpoint for 10
-minutes, then re-probes the LAN — so coming home restores the fast path on its
-own. Because unattended non-loopback endpoints require verified HTTPS (never
+With a public address, read-only polls try the LAN endpoint first and the public
+one only on failure. That order matters: this widget polls all day, and pointing
+that at a public edge with a rate limiter or an IP-ban daemon is how you lock
+yourself out of your own server. After a fallback it stays on the public endpoint
+for 10 minutes, then re-probes the LAN — so coming home restores the fast path on
+its own. Because unattended non-loopback endpoints require verified HTTPS (never
 plain HTTP to private LAN IPs), automatic re-probing on another network fails
 TLS verification before sending the API key and falls back cleanly to
 `public_url`. The popup shows `remote` while on that path. A wrong API key never
 fails over: it is reported as `auth failed` from the first address that answers.
+Approve and decline POSTs never fail over across origins: the widget pins each
+action to the exact endpoint and origin digest that served the displayed row, and
+`poll.py` requires the server's response to confirm both the expected request `id`
+and its new `status` (`2` for approve, `3` for decline) before reporting success.
 
 Then enable it:
 
@@ -123,8 +127,9 @@ directly over SSH:
 ```
 
 Failures are distinct on purpose — `not configured`, `bad config`, `unreachable`,
-`auth failed`, `tls verify failed`, `invalid response`, `poll timed out`, `timed out`,
-`http 500` — because a dead API key or broken server must never render as an empty queue.
+`auth failed`, `tls verify failed`, `invalid response`, `endpoint changed`,
+`poll timed out`, `timed out`, `http 500` — because a dead API key or broken server
+must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 

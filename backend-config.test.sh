@@ -66,7 +66,8 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(LOG, "w") as f:
             f.write(got)
         ok = got == KEY and self.path.startswith("/api/v1/request/")
-        reply(self, 200 if ok else 401, json.dumps({"id": 7}).encode())
+        status = 3 if self.path.endswith("/decline") else 2
+        reply(self, 200 if ok else 401, json.dumps({"id": 7, "status": status}).encode())
 
     def log_message(self, *a):
         pass
@@ -85,7 +86,7 @@ class Catch(H):
     def _got(self):
         with open(CATCH_LOG, "w") as f:
             f.write(self.headers.get("X-Api-Key", ""))
-        reply(self, 200, json.dumps({"pending": 0, "id": 7}).encode())
+        reply(self, 200, json.dumps({"pending": 0, "id": 7, "status": 2}).encode())
     do_GET = do_POST = _got
 
 
@@ -101,7 +102,7 @@ class RogueTLS(H):
     def _got(self):
         with open(ROGUE_LOG, "w") as f:
             f.write(self.headers.get("X-Api-Key", ""))
-        reply(self, 200, json.dumps({"pending": 0, "id": 7}).encode())
+        reply(self, 200, json.dumps({"pending": 0, "id": 7, "status": 2}).encode())
     do_GET = do_POST = _got
 
 
@@ -215,6 +216,21 @@ else
   fail=$((fail + 1)); echo "  FAIL  endpoint.json does not record the public choice: $(cat "$ENDPOINT" 2>/dev/null)"
 fi
 run "an action follows the same fallback" '"ok":true,"id":7,"action":"approve"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7
+rm -f "$ENDPOINT"
+run "unpinned action never fails over from dead LAN to public_url" '"error":"unreachable"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    public_url never received a failed-over POST"
+else
+  fail=$((fail + 1)); echo "  FAIL  public_url unexpectedly received a POST after LAN failure"
+fi
+PUB_ORIGIN=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:32])' "$UT")
+run "pinned action targets public directly with matching origin_id" '"ok":true,"id":7,"action":"approve"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7 public "$PUB_ORIGIN"
+run "pinned action rejects mismatched origin_id pre-network" '"error":"endpoint changed"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}" approve 7 public "00000000000000000000000000000000"
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    mismatched origin_id never touched the network"
+else
+  fail=$((fail + 1)); echo "  FAIL  mismatched origin_id sent a request to the server"
+fi
 rm -f "$ENDPOINT"
 run "public_url defaults to web_base" '"endpoint": "public"' "{\"url\":\"$DEAD\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"$UT\"}"
 rm -f "$ENDPOINT"

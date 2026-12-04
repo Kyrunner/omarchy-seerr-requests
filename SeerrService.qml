@@ -18,6 +18,7 @@ Item {
   property bool truncated: false
   property bool stale: false          // last poll failed but we still have old data
   property string endpoint: ""        // "lan" or "public": which address answered
+  property string originId: ""        // opaque origin digest of the endpoint that answered
 
   // True only once a failure has persisted past the grace window, or when the
   // problem is a configuration one, which is never transient. Panels render
@@ -70,8 +71,18 @@ Item {
     return /^https?:\/\/[^/]/i.test(s) ? s : ""
   }
 
-  function sanitizeItems(rawItems) {
+  function cleanEndpoint(val) {
+    return (val === "lan" || val === "public") ? val : ""
+  }
+
+  function cleanOriginId(val) {
+    return (typeof val === "string" && /^[0-9a-f]{32}$/.test(val)) ? val : ""
+  }
+
+  function sanitizeItems(rawItems, ep, orig) {
     var out = []
+    var safeEp = cleanEndpoint(ep)
+    var safeOrig = cleanOriginId(orig)
     for (var i = 0; i < rawItems.length; i++) {
       var it = rawItems[i]
       if (!it || typeof it !== "object") continue
@@ -86,7 +97,9 @@ Item {
         seasons: cleanText(it.seasons, 80),
         requested_by: cleanText(it.requested_by, 100) || "someone",
         created_at: cleanText(it.created_at, 40),
-        web_url: cleanWebUrl(it.web_url)
+        web_url: cleanWebUrl(it.web_url),
+        endpoint: safeEp,
+        origin_id: safeOrig
       })
     }
     return out
@@ -175,10 +188,13 @@ Item {
             var overLimit = items.length > svc.maxItems
             var bounded = overLimit ? items.slice(0, svc.maxItems) : items
             var parsedPending = Number(d.pending)
+            var ep = svc.cleanEndpoint(d.endpoint)
+            var orig = svc.cleanOriginId(d.origin_id)
             svc.pending = (isFinite(parsedPending) && parsedPending >= 0) ? Math.floor(parsedPending) : 0
-            svc.requests = svc.sanitizeItems(bounded)
+            svc.endpoint = ep
+            svc.originId = orig
+            svc.requests = svc.sanitizeItems(bounded, ep, orig)
             svc.truncated = !!d.truncated || overLimit
-            svc.endpoint = d.endpoint ? svc.cleanText(d.endpoint, 32) : ""
             svc.stale = false
             readiness.succeeded()
           } else {
@@ -255,23 +271,31 @@ Item {
     poll.running = true
   }
 
-  function act(verb, id) {
+  function act(verb, id, targetEndpoint, targetOrigin) {
     if (action.running || busyId !== 0) return
     if (verb !== "approve" && verb !== "decline") return
     var numId = Number(id)
     if (!isFinite(numId) || Math.floor(numId) !== numId || numId <= 0) return
+    var ep = cleanEndpoint(targetEndpoint !== undefined ? targetEndpoint : svc.endpoint)
+    var orig = cleanOriginId(targetOrigin !== undefined ? targetOrigin : svc.originId)
+    if (!ep || !orig) {
+      failedId = numId
+      actionError = "missing endpoint origin"
+      svc.refresh()
+      return
+    }
     busyId = numId
     failedId = 0
     actionError = ""
     actionTimedOut = false
     actionHandled = false
-    action.command = ["bash", pluginDir + "/backend.sh", verb, String(numId)]
+    action.command = ["bash", pluginDir + "/backend.sh", verb, String(numId), ep, orig]
     actionWatchdog.restart()
     action.running = true
   }
 
-  function approve(id) { act("approve", id) }
-  function decline(id) { act("decline", id) }
+  function approve(id, targetEndpoint, targetOrigin) { act("approve", id, targetEndpoint, targetOrigin) }
+  function decline(id, targetEndpoint, targetOrigin) { act("decline", id, targetEndpoint, targetOrigin) }
 
   Readiness {
     id: readiness
