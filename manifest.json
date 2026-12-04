@@ -17,7 +17,8 @@
     "defaults": {
       "refreshIntervalSec": 60,
       "notifyOnNew": true,
-      "hideWhenEmpty": true
+      "hideWhenEmpty": true,
+      "showPosters": false
     },
     "schema": [
       {
@@ -40,6 +41,12 @@
         "type": "boolean",
         "label": "Hide from the bar when nothing is pending",
         "defaultValue": true
+      },
+      {
+        "key": "showPosters",
+        "type": "boolean",
+        "label": "Load posters from TMDB (image.tmdb.org) when popup is open",
+        "defaultValue": false
       }
     ]
   }

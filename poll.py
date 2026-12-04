@@ -741,26 +741,31 @@ def api(path, method="GET", endpoint=None, origin_id=None):
     exists, otherwise [lan, public]. Each unique endpoint is attempted at most
     once per call, so an unwritable endpoint.json can never cause recursion.
 
-    State-changing methods (such as POST) and explicitly pinned calls
-    (endpoint/origin_id) target one origin only and never fail over or retry
-    against another configured origin.
+    State-changing methods (such as POST) require both an explicit endpoint
+    ("lan" or "public") and a matching 32-hex origin_id, never choose a
+    destination from current configuration or cached endpoint.json state, and
+    never fail over or retry against another configured origin.
     """
     global _chosen, _LAST_ENDPOINT, _LAST_ORIGIN_ID
     method_upper = method.upper() if isinstance(method, str) else ""
 
-    if endpoint is not None or origin_id is not None:
+    if method_upper != "GET" or endpoint is not None or origin_id is not None:
+        if endpoint is None and origin_id is None:
+            raise EndpointRefused("missing endpoint origin")
         if endpoint not in ("lan", "public"):
             raise EndpointRefused("invalid endpoint")
+        if method_upper != "GET" or origin_id is not None:
+            if origin_id is None:
+                raise EndpointRefused("missing endpoint origin")
+            if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
+                raise EndpointRefused("invalid origin")
         cand = _configured_endpoint(endpoint)
         if cand is None:
             raise EndpointRefused("endpoint not configured")
         which, base, tmo = cand
         actual_origin = _origin_id(base)
-        if origin_id is not None:
-            if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
-                raise EndpointRefused("invalid origin")
-            if not actual_origin or actual_origin != origin_id:
-                raise EndpointRefused("endpoint changed")
+        if origin_id is not None and (not actual_origin or actual_origin != origin_id):
+            raise EndpointRefused("endpoint changed")
         result = _call(which, base, path, method, tmo)
         _chosen = (which, base, tmo)
         _LAST_ENDPOINT = which
@@ -793,18 +798,6 @@ def api(path, method="GET", endpoint=None, origin_id=None):
 
     if not candidates:
         raise RuntimeError("no endpoint configured")
-
-    # Never fail over or retry a non-GET request on another configured origin:
-    # after a timeout or partial failure the first origin may already have
-    # applied the change, and another origin could be a different Seerr
-    # instance where the same numeric ID refers to a different request.
-    if method_upper != "GET":
-        which, base, tmo = candidates[0]
-        result = _call(which, base, path, method, tmo)
-        _chosen = (which, base, tmo)
-        _LAST_ENDPOINT = which
-        _LAST_ORIGIN_ID = _origin_id(base)
-        return result
 
     last = None
     for which, base, tmo in candidates:
@@ -1196,13 +1189,14 @@ def act(verb, req_id, endpoint=None, origin_id=None):
         or int(req_id) <= 0
     ):
         out({"ok": False, "error": "bad request id"}, 1)
-    if endpoint is not None and endpoint not in ("lan", "public"):
+    if endpoint is None and origin_id is None:
+        out({"ok": False, "error": "missing endpoint origin"}, 1)
+    if endpoint not in ("lan", "public"):
         out({"ok": False, "error": "invalid endpoint"}, 1)
-    if origin_id is not None:
-        if endpoint is None:
-            out({"ok": False, "error": "invalid endpoint"}, 1)
-        if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
-            out({"ok": False, "error": "invalid origin"}, 1)
+    if origin_id is None:
+        out({"ok": False, "error": "missing endpoint origin"}, 1)
+    if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
+        out({"ok": False, "error": "invalid origin"}, 1)
 
     expected_id = int(req_id)
     _start_deadline(ACTION_DEADLINE_SEC)

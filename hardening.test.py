@@ -170,7 +170,7 @@ class HardeningTests(unittest.TestCase):
             poll.ACTION_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act("approve", "7")
+            code, res = self._run_act("approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL))
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
             self.assertFalse(res["ok"])
@@ -211,7 +211,7 @@ class HardeningTests(unittest.TestCase):
             poll.ACTION_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act("approve", "7")
+            code, res = self._run_act("approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL))
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
             self.assertFalse(res["ok"])
@@ -237,7 +237,7 @@ class HardeningTests(unittest.TestCase):
             poll.LAN_TIMEOUT = 5.0
 
             t0 = time.monotonic()
-            code_act, res_act = self._run_act("decline", "11")
+            code_act, res_act = self._run_act("decline", "11", endpoint="lan", origin_id=poll._origin_id(poll.URL))
             elapsed_act = time.monotonic() - t0
             self.assertEqual(code_act, 1)
             self.assertEqual(res_act["error"], "timed out")
@@ -268,7 +268,7 @@ class HardeningTests(unittest.TestCase):
             poll.ACTION_DEADLINE_SEC = 0.45
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act("approve", "7")
+            code, res = self._run_act("approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL))
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
             self.assertEqual(res["error"], "timed out")
@@ -327,7 +327,7 @@ class HardeningTests(unittest.TestCase):
             poll.ACTION_DEADLINE_SEC = 0.5
             poll.LAN_TIMEOUT = 5.0
             t0 = time.monotonic()
-            code, res = self._run_act("approve", "7")
+            code, res = self._run_act("approve", "7", endpoint="lan", origin_id=poll._origin_id(poll.URL))
             elapsed = time.monotonic() - t0
             self.assertEqual(code, 1)
             self.assertEqual(res["error"], "timed out")
@@ -358,7 +358,13 @@ class HardeningTests(unittest.TestCase):
             env["XDG_STATE_HOME"] = self.state_home
             env["PATH"] = fake_bin + ":" + env.get("PATH", "")
             proc = subprocess.run(
-                [os.path.join(PLUGIN_DIR, "backend.sh"), "approve", "7"],
+                [
+                    os.path.join(PLUGIN_DIR, "backend.sh"),
+                    "approve",
+                    "7",
+                    "lan",
+                    poll._origin_id("http://127.0.0.1:1"),
+                ],
                 env=env,
                 capture_output=True,
                 text=True,
@@ -385,7 +391,13 @@ class HardeningTests(unittest.TestCase):
             env["OMARCHY_SEERR_CONFIG"] = cfg2
             env["XDG_STATE_HOME"] = self.state_home
             proc = subprocess.Popen(
-                [os.path.join(PLUGIN_DIR, "backend.sh"), "approve", "7"],
+                [
+                    os.path.join(PLUGIN_DIR, "backend.sh"),
+                    "approve",
+                    "7",
+                    "lan",
+                    poll._origin_id("http://127.0.0.1:%d" % port),
+                ],
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -518,9 +530,11 @@ class HardeningTests(unittest.TestCase):
             poll.URL = "http://127.0.0.1:%d" % port
             poll.WEB_BASE = poll.URL
 
+            lan_orig = poll._origin_id(poll.URL)
+
             # Non-ASCII digits, zero, negative, empty must be rejected pre-network.
             for bad_id in ("", "0", "-5", "abc", "\u0661\u0662", "\u00b2", "7/extra"):
-                code, res = self._run_act("approve", bad_id)
+                code, res = self._run_act("approve", bad_id, endpoint="lan", origin_id=lan_orig)
                 self.assertEqual(code, 1, bad_id)
                 self.assertEqual(res["error"], "bad request id", bad_id)
             self.assertEqual(hit_count[0], 0)
@@ -547,7 +561,7 @@ class HardeningTests(unittest.TestCase):
             for raw, want_err in bad_bodies:
                 reply_spec["raw"] = raw
                 poll._chosen = None
-                code, res = self._run_act("approve", "7")
+                code, res = self._run_act("approve", "7", endpoint="lan", origin_id=lan_orig)
                 self.assertEqual(code, 1, raw)
                 self.assertFalse(res["ok"], raw)
                 self.assertEqual(res["error"], want_err, raw)
@@ -562,19 +576,19 @@ class HardeningTests(unittest.TestCase):
             ):
                 reply_spec["raw"] = raw
                 poll._chosen = None
-                code, res = self._run_act("decline", "7")
+                code, res = self._run_act("decline", "7", endpoint="lan", origin_id=lan_orig)
                 self.assertEqual(code, 1, raw)
                 self.assertFalse(res["ok"], raw)
                 self.assertEqual(res["error"], "invalid response", raw)
 
             # Valid approve (status 2) and decline (status 3)
             reply_spec["raw"] = json.dumps({"id": 7, "status": 2}).encode()
-            code, res = self._run_act("approve", "7")
+            code, res = self._run_act("approve", "7", endpoint="lan", origin_id=lan_orig)
             self.assertEqual(code, 0)
             self.assertEqual(res, {"ok": True, "id": 7, "action": "approve"})
 
             reply_spec["raw"] = json.dumps({"id": 7, "status": 3}).encode()
-            code, res = self._run_act("decline", "7")
+            code, res = self._run_act("decline", "7", endpoint="lan", origin_id=lan_orig)
             self.assertEqual(code, 0)
             self.assertEqual(res, {"ok": True, "id": 7, "action": "decline"})
         finally:
@@ -666,22 +680,21 @@ class HardeningTests(unittest.TestCase):
             self.assertRegex(pub_orig, r"^[0-9a-f]{32}$")
 
             # 1. Uncertain LAN failures (connection drop, HTTP 500, timeout) must NEVER
-            # retry the POST on PUBLIC_URL (both unpinned and pinned).
+            # retry the POST on PUBLIC_URL.
             for fail_mode in ("drop", "500", "timeout"):
                 lan_mode["mode"] = fail_mode
                 poll.ACTION_DEADLINE_SEC = 0.45 if fail_mode == "timeout" else 5.0
                 poll.LAN_TIMEOUT = 0.45 if fail_mode == "timeout" else 2.5
-                for ep_arg, orig_arg in ((None, None), ("lan", lan_orig)):
-                    lan_posts.clear()
-                    pub_posts.clear()
-                    poll._chosen = None
-                    code, res = self._run_act("approve", "7", endpoint=ep_arg, origin_id=orig_arg)
-                    self.assertEqual(code, 1, (fail_mode, ep_arg))
-                    self.assertFalse(res["ok"], (fail_mode, ep_arg))
-                    self.assertEqual(len(lan_posts), 1, (fail_mode, ep_arg))
-                    self.assertEqual(pub_posts, [], "POST must not fail over to public on %s" % fail_mode)
+                lan_posts.clear()
+                pub_posts.clear()
+                poll._chosen = None
+                code, res = self._run_act("approve", "7", endpoint="lan", origin_id=lan_orig)
+                self.assertEqual(code, 1, fail_mode)
+                self.assertFalse(res["ok"], fail_mode)
+                self.assertEqual(len(lan_posts), 1, fail_mode)
+                self.assertEqual(pub_posts, [], "POST must not fail over to public on %s" % fail_mode)
 
-            # 2. Uncertain PUBLIC failures when sticky_public is active must NEVER fail over to LAN.
+            # 2. Uncertain PUBLIC failures must NEVER fail over to LAN.
             poll.ACTION_DEADLINE_SEC = 5.0
             poll.LAN_TIMEOUT = 2.5
             lan_mode["mode"] = "ok"
@@ -691,18 +704,42 @@ class HardeningTests(unittest.TestCase):
             )
             for fail_mode in ("drop", "500"):
                 pub_mode["mode"] = fail_mode
-                for ep_arg, orig_arg in ((None, None), ("public", pub_orig)):
-                    lan_posts.clear()
-                    pub_posts.clear()
-                    poll._chosen = None
-                    code, res = self._run_act("approve", "7", endpoint=ep_arg, origin_id=orig_arg)
-                    self.assertEqual(code, 1, (fail_mode, ep_arg))
-                    self.assertFalse(res["ok"], (fail_mode, ep_arg))
-                    self.assertEqual(len(pub_posts), 1, (fail_mode, ep_arg))
-                    self.assertEqual(lan_posts, [], "POST must not fail over to lan on %s" % fail_mode)
+                lan_posts.clear()
+                pub_posts.clear()
+                poll._chosen = None
+                code, res = self._run_act("approve", "7", endpoint="public", origin_id=pub_orig)
+                self.assertEqual(code, 1, fail_mode)
+                self.assertFalse(res["ok"], fail_mode)
+                self.assertEqual(len(pub_posts), 1, fail_mode)
+                self.assertEqual(lan_posts, [], "POST must not fail over to lan on %s" % fail_mode)
 
-            # 3. Pinned public action targets public even after sticky_public expires.
+            # 3. Bare request IDs, endpoint-only calls, and direct unpinned POSTs
+            # must be refused pre-network (never reading endpoint.json or _chosen).
             pub_mode["mode"] = "ok"
+            lan_posts.clear()
+            pub_posts.clear()
+            poll._chosen = ("lan", poll.URL, poll.LAN_TIMEOUT)
+            for verb in ("approve", "decline"):
+                for ep_arg, orig_arg, want_err in (
+                    (None, None, "missing endpoint origin"),
+                    ("lan", None, "missing endpoint origin"),
+                    ("public", None, "missing endpoint origin"),
+                ):
+                    code, res = self._run_act(verb, "7", endpoint=ep_arg, origin_id=orig_arg)
+                    self.assertEqual(code, 1, (verb, ep_arg, orig_arg))
+                    self.assertEqual(res["error"], want_err, (verb, ep_arg, orig_arg))
+            for argv in (["approve", "7"], ["decline", "7"], ["approve", "7", "lan"]):
+                code, res = self._run_main(argv)
+                self.assertEqual(code, 1, argv)
+                self.assertEqual(res["error"], "missing endpoint origin", argv)
+            for ep_arg, orig_arg in ((None, None), ("lan", None), ("public", None)):
+                with self.assertRaises(poll.EndpointRefused) as ctx:
+                    poll.api("/api/v1/request/7/approve", method="POST", endpoint=ep_arg, origin_id=orig_arg)
+                self.assertEqual(str(ctx.exception), "missing endpoint origin")
+            self.assertEqual(lan_posts, [])
+            self.assertEqual(pub_posts, [])
+
+            # 4. Pinned public action targets public even after sticky_public expires.
             poll.save_json(poll.ENDPOINT_FILE, {})
             lan_posts.clear()
             pub_posts.clear()
@@ -713,7 +750,7 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(lan_posts, [])
             self.assertEqual(pub_posts, ["/api/v1/request/7/decline"])
 
-            # 4. Origin mismatch or invalid endpoint/origin fails pre-network.
+            # 5. Origin mismatch or invalid endpoint/origin fails pre-network.
             lan_posts.clear()
             pub_posts.clear()
             for ep_arg, orig_arg, want_err in (
@@ -730,7 +767,7 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(lan_posts, [])
             self.assertEqual(pub_posts, [])
 
-            # 5. Stale origin_id in endpoint.json invalidates sticky_public.
+            # 6. Stale origin_id in endpoint.json invalidates sticky_public.
             now = 10000.0
             self.assertTrue(
                 poll._sticky_public_valid(
@@ -747,7 +784,8 @@ class HardeningTests(unittest.TestCase):
                 )
             )
 
-            # 6. End-to-end poll emits endpoint + origin_id, accepted by backend.sh action.
+            # 7. End-to-end poll emits endpoint + origin_id, accepted by backend.sh action,
+            # while bare CLI approval and post-reconfig approval are both refused pre-network.
             cfg = os.path.join(self.tmp.name, "e2e_pin.json")
             with open(cfg, "w") as f:
                 json.dump(
@@ -774,6 +812,19 @@ class HardeningTests(unittest.TestCase):
             self.assertEqual(poll_json["endpoint"], "public")
             self.assertEqual(poll_json["origin_id"], pub_orig)
 
+            # Bare CLI command refused pre-network even with sticky endpoint.json present
+            pub_posts.clear()
+            p_bare = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "approve", "7"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_bare.returncode, 1)
+            self.assertEqual(json.loads(p_bare.stdout)["error"], "missing endpoint origin")
+            self.assertEqual(pub_posts, [])
+
             p_act = subprocess.run(
                 [
                     os.path.join(PLUGIN_DIR, "backend.sh"),
@@ -789,6 +840,37 @@ class HardeningTests(unittest.TestCase):
             )
             self.assertEqual(p_act.returncode, 0, p_act.stdout + p_act.stderr)
             self.assertEqual(json.loads(p_act.stdout), {"ok": True, "id": 7, "action": "approve"})
+
+            # If config is repointed at another Seerr instance after polling, the previously
+            # polled endpoint/origin_id is refused pre-network without modifying the new server.
+            with open(cfg, "w") as f:
+                json.dump(
+                    {
+                        "url": "http://127.0.0.1:%d" % lan_port,
+                        "public_url": "https://127.0.0.1:44443",
+                        "api_key": "test-api-key",
+                    },
+                    f,
+                )
+            lan_posts.clear()
+            pub_posts.clear()
+            p_changed = subprocess.run(
+                [
+                    os.path.join(PLUGIN_DIR, "backend.sh"),
+                    "approve",
+                    "7",
+                    poll_json["endpoint"],
+                    poll_json["origin_id"],
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_changed.returncode, 1)
+            self.assertEqual(json.loads(p_changed.stdout)["error"], "endpoint changed")
+            self.assertEqual(lan_posts, [])
+            self.assertEqual(pub_posts, [])
         finally:
             if old_ssl_cert is None:
                 os.environ.pop("SSL_CERT_FILE", None)
@@ -1088,6 +1170,29 @@ class HardeningTests(unittest.TestCase):
         self.assertIn("seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id)", panel_src)
         self.assertIn("seerr.decline(modelData.id, modelData.endpoint, modelData.origin_id)", panel_src)
         self.assertIn("enabled: seerr.busyId === 0 && row.validTarget", panel_src)
+        # Posters must never be instantiated while the popup is closed and must be opt-in.
+        self.assertIn("model: root.opened ? seerr.requests : []", panel_src)
+        self.assertIn("active: root.opened && root.showPosters && row.validPoster", panel_src)
+        self.assertIn("source: (root.opened && root.showPosters && row.validPoster) ? modelData.poster : \"\"", panel_src)
+        self.assertIn("? !!root.settings.showPosters : false", panel_src)
+        self.assertNotIn("source: row.validPoster ? modelData.poster", panel_src)
+
+        with open(os.path.join(PLUGIN_DIR, "manifest.json")) as f:
+            manifest = json.load(f)
+        self.assertIs(manifest["barWidget"]["defaults"]["showPosters"], False)
+        poster_schema = [s for s in manifest["barWidget"]["schema"] if s["key"] == "showPosters"]
+        self.assertEqual(len(poster_schema), 1)
+        self.assertEqual(poster_schema[0]["type"], "boolean")
+        self.assertIs(poster_schema[0]["defaultValue"], False)
+        self.assertIn("image.tmdb.org", poster_schema[0]["label"])
+
+        with open(os.path.join(PLUGIN_DIR, "README.md")) as f:
+            readme = f.read()
+        self.assertIn("image.tmdb.org", readme)
+        self.assertIn("showPosters", readme)
+        self.assertIn("./backend.sh approve 140 lan <origin_id>", readme)
+        self.assertIn("./backend.sh decline 140 lan <origin_id>", readme)
+        self.assertNotRegex(readme, r"\./backend\.sh (?:approve|decline) 140\s*(?:#|\n)")
 
         # Execute SeerrService.qml's JS helper functions under Node to verify exact runtime behavior.
         fn_block = re.search(

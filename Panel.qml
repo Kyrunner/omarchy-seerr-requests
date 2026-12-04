@@ -55,6 +55,8 @@ Panel {
 
   readonly property bool hideWhenEmpty: (root.settings && root.settings.hideWhenEmpty !== undefined)
                                         ? root.settings.hideWhenEmpty : true
+  readonly property bool showPosters: (root.settings && root.settings.showPosters !== undefined)
+                                      ? !!root.settings.showPosters : false
 
   // "2026-08-09T13:38:48.000Z" -> "2d ago". Anything older than a week is a date,
   // because "23d ago" stops meaning anything and starts being a number to decode.
@@ -248,7 +250,7 @@ Panel {
           }
 
           Repeater {
-            model: seerr.requests
+            model: root.opened ? seerr.requests : []
             delegate: RowLayout {
               id: row
               required property var modelData
@@ -271,18 +273,27 @@ Panel {
                                                   && modelData.poster.indexOf("..") === -1
                                                   && /^https:\/\/image\.tmdb\.org\/t\/p\/w185\/[A-Za-z0-9_.-]{1,128}$/.test(modelData.poster)
 
-              Image {
+              // Poster images are fetched from TMDB (image.tmdb.org) only when
+              // the popup is open AND the user opted in via showPosters, so
+              // background polls never send queue poster IDs or the client IP
+              // to TMDB without user consent and action.
+              Loader {
+                id: posterLoader
                 Layout.alignment: Qt.AlignTop
-                visible: row.validPoster
-                source: row.validPoster ? modelData.poster : ""
-                sourceSize.width: Style.space(92)   // 2x the slot: TMDB w185 downscaled stays crisp on HiDPI
-                sourceSize.height: Style.space(138) // 2x the 2:3 slot so decode size is bounded in both axes
+                active: root.opened && root.showPosters && row.validPoster
+                visible: active
                 Layout.preferredWidth: Style.space(46)
                 Layout.preferredHeight: Style.space(69)   // posters are 2:3
-                fillMode: Image.PreserveAspectFit
-                smooth: true
-                asynchronous: true                  // never let a slow CDN stall the panel
-                opacity: row.busy ? 0.4 : 1.0
+                sourceComponent: Image {
+                  anchors.fill: parent
+                  source: (root.opened && root.showPosters && row.validPoster) ? modelData.poster : ""
+                  sourceSize.width: Style.space(92)   // 2x the slot: TMDB w185 downscaled stays crisp on HiDPI
+                  sourceSize.height: Style.space(138) // 2x the 2:3 slot so decode size is bounded in both axes
+                  fillMode: Image.PreserveAspectFit
+                  smooth: true
+                  asynchronous: true                  // never let a slow CDN stall the panel
+                  opacity: row.busy ? 0.4 : 1.0
+                }
               }
 
               ColumnLayout {

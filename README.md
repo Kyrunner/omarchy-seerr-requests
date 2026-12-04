@@ -49,10 +49,13 @@ plain HTTP to private LAN IPs), automatic re-probing on another network fails
 TLS verification before sending the API key and falls back cleanly to
 `public_url`. The popup shows `remote` while on that path. A wrong API key never
 fails over: it is reported as `auth failed` from the first address that answers.
-Approve and decline POSTs never fail over across origins: the widget pins each
-action to the exact endpoint and origin digest that served the displayed row, and
-`poll.py` requires the server's response to confirm both the expected request `id`
-and its new `status` (`2` for approve, `3` for decline) before reporting success.
+Approve and decline POSTs never fail over across origins and never choose a
+destination from current configuration or cached state: every action (both from
+the widget and from the CLI) requires the exact `endpoint` (`lan` or `public`)
+and 32-hex `origin_id` digest returned by the poll, verifies it still matches
+the active configuration before sending the POST, and requires the server's
+response to confirm both the expected request `id` and its new `status` (`2`
+for approve, `3` for decline) before reporting success.
 
 Then enable it:
 
@@ -89,6 +92,14 @@ In the bar widget's settings (or `bar.layout` in `shell.json`):
 | `refreshIntervalSec` | 60 | 15–600 |
 | `notifyOnNew` | true | Desktop notification when a new request appears |
 | `hideWhenEmpty` | true | Off keeps a dim widget in the bar at zero pending |
+| `showPosters` | false | Opt-in: fetch poster thumbnails from TMDB (`https://image.tmdb.org`) while the popup is open |
+
+**Poster privacy:** Background polls only talk to your configured Seerr server
+and never fetch posters while the popup is closed. Poster thumbnails are
+disabled by default (`showPosters: false`). Enabling `showPosters` causes the
+popup — only when open — to fetch `w185` poster images directly from TMDB
+(`https://image.tmdb.org/t/p/w185/...`), which sends the poster path for each
+displayed request and your client IP address to TMDB.
 
 ## Dependencies
 
@@ -120,16 +131,21 @@ config and never edits it, and it touches no other file on your system.
 directly over SSH:
 
 ```bash
-./backend.sh              # poll; prints the state as JSON
-./backend.sh --notify     # poll, and toast anything newly pending
-./backend.sh approve 140  # approve request 140
-./backend.sh decline 140
+./backend.sh                                 # poll; prints the state as JSON (includes endpoint and origin_id)
+./backend.sh --notify                        # poll, and toast anything newly pending
+./backend.sh approve 140 lan <origin_id>     # approve request 140 on that polled endpoint/origin
+./backend.sh decline 140 lan <origin_id>     # decline request 140 on that polled endpoint/origin
 ```
 
+`approve` and `decline` require both the `endpoint` (`lan` or `public`) and the
+32-character hex `origin_id` from the poll output — a bare request ID is refused
+(`missing endpoint origin`) so a configuration or network change between reading
+the queue and acting can never modify a different Seerr instance.
+
 Failures are distinct on purpose — `not configured`, `bad config`, `unreachable`,
-`auth failed`, `tls verify failed`, `invalid response`, `endpoint changed`,
-`poll timed out`, `timed out`, `http 500` — because a dead API key or broken server
-must never render as an empty queue.
+`auth failed`, `tls verify failed`, `invalid response`, `missing endpoint origin`,
+`endpoint changed`, `poll timed out`, `timed out`, `http 500` — because a dead
+API key or broken server must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 
@@ -156,7 +172,7 @@ Plugin code is MIT — see `LICENSE`.
 
 ## Preview image
 
-`preview.png` shows *Night of the Living Dead* (1968), which is in the public
-domain in the US — its original release prints omitted the copyright notice, so
-neither the film nor its poster art is under copyright. No studio artwork is
-reproduced anywhere in this repository.
+`preview.png` shows *Night of the Living Dead* (1968) (with `showPosters`
+enabled), which is in the public domain in the US — its original release prints
+omitted the copyright notice, so neither the film nor its poster art is under
+copyright. No studio artwork is reproduced anywhere in this repository.

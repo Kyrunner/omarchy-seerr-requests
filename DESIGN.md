@@ -65,9 +65,12 @@ iterative pass of at most one attempt per unique endpoint (`[public, lan]` when
 sticky-public is valid, else `[lan, public]`) for `GET` requests only, so an
 unwritable `endpoint.json` can never trigger recursion or misreport `endpoint`.
 It defaults to `web_base` because the public web UI is the same Seerr and serves
-the API too. Approve/decline runs in `poll.py` against a single pinned origin
-(the endpoint and origin digest that served the displayed row) and never fails
-over or retries a `POST` on another configured origin. Auth failures never fail
+the API too. Approve/decline runs in `poll.py` against a single explicitly
+pinned origin — every invocation (from QML or the CLI) requires both the
+`endpoint` (`lan` or `public`) and 32-hex `origin_id` digest from the poll
+response, never selects a destination from current configuration or cached
+`endpoint.json` state, and never fails over or retries a `POST` on another
+configured origin. Auth failures never fail
 over — retrying a bad key against the public edge is how you get banned by your
 own rate limiter.
 
@@ -128,7 +131,11 @@ entries validated on load), so a request sitting pending for a day is resolved
 once rather than 1,440 times. Cache entries are immutable (a film's title and
 year do not change) and keyed `<mediaType>:<tmdbId>`. Poster paths are validated
 against `/[A-Za-z0-9_.-]{1,128}` (no `..`), and emitted text fields are
-sanitized and length-capped in both `poll.py` and `SeerrService.qml`.
+sanitized and length-capped in both `poll.py` and `SeerrService.qml`. `Panel.qml`
+does not instantiate request delegates or poster `Image` elements while the
+popup is closed (`root.opened === false`), and fetching poster thumbnails from
+`https://image.tmdb.org` is opt-in (`showPosters`, default `false`) so
+background polls and default popup opens send zero requests to TMDB.
 
 Both the requested page size (`MAX_ITEMS = 50`) and whole-operation monotonic
 deadlines (`POLL_DEADLINE_SEC = 14.0`, `ACTION_DEADLINE_SEC = 12.0`, backed by
@@ -217,8 +224,8 @@ the `Color` singleton instead.
 
 ## Approve / decline
 
-`backend.sh approve <id> [endpoint [origin_id]]` and
-`backend.sh decline <id> [endpoint [origin_id]]` POST to
+`backend.sh approve <id> <endpoint> <origin_id>` and
+`backend.sh decline <id> <endpoint> <origin_id>` POST to
 `/api/v1/request/<id>/approve|decline` inside `ACTION_DEADLINE_SEC = 12.0`
 (wrapped by `backend.sh`'s 18s `timeout` and `SeerrService.qml`'s 20s
 `actionWatchdog`), then the panel re-polls (queueing the refresh if a poll is
@@ -226,16 +233,19 @@ already in flight).
 
 `SeerrService.qml` attaches the polling `endpoint` (`lan` or `public`) and
 32-hex canonical `origin_id` digest to every displayed row and passes both to
-`backend.sh` on approve/decline. `poll.py` verifies the pinned endpoint and
-origin digest match the active configuration before touching the network, sends
-the `POST` to that single origin only (never failing over or retrying across
-configured origins on any error or uncertain result, even on unpinned CLI calls),
-requires a positive ASCII decimal request ID, and requires the POST response to
-be a JSON object with no `error`, the exact expected integer `id`, and the exact
-expected integer `status` (`2` for approve, `3` for decline) before reporting
-success. If the 20s `actionWatchdog` fires in QML, it marks the row timed out,
-clears `busyId`, stops the worker, and refreshes anyway because the server may
-have applied the action before the reply stalled.
+`backend.sh` on approve/decline. Both `poll.py`'s `act()` and `api()` require
+the explicit `endpoint` and 32-hex `origin_id` for every non-`GET` call (bare
+request IDs are refused with `missing endpoint origin`, never consulting
+`endpoint.json` or picking a destination from current configuration), verify
+that the pinned origin still matches the active configuration before touching
+the network (`endpoint changed` otherwise), send the `POST` to that single
+origin only (never failing over or retrying across configured origins on any
+error or uncertain result), require a positive ASCII decimal request ID, and
+require the POST response to be a JSON object with no `error`, the exact
+expected integer `id`, and the exact expected integer `status` (`2` for approve,
+`3` for decline) before reporting success. If the 20s `actionWatchdog` fires in
+QML, it marks the row timed out, clears `busyId`, stops the worker, and refreshes
+anyway because the server may have applied the action before the reply stalled.
 
 The row shows working state during the call and surfaces the error inline on
 failure. It does not optimistically remove the row — an approve that silently
@@ -249,6 +259,7 @@ queue you believe you cleared.
 | `refreshIntervalSec` | integer | 60 | 15–600 |
 | `notifyOnNew` | boolean | true | |
 | `hideWhenEmpty` | boolean | true | |
+| `showPosters` | boolean | false | |
 
 ## Out of scope
 
