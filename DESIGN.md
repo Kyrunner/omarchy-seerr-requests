@@ -224,26 +224,35 @@ the `Color` singleton instead.
 
 ## Approve / decline
 
-`backend.sh approve <id> <endpoint> <origin_id>` and
-`backend.sh decline <id> <endpoint> <origin_id>` POST to
+`backend.sh approve <id> <endpoint> <origin_id> <request_hash>` and
+`backend.sh decline <id> <endpoint> <origin_id> <request_hash>` verify the live
+request state via a pinned `GET /api/v1/request/<id>` and then POST to
 `/api/v1/request/<id>/approve|decline` inside `ACTION_DEADLINE_SEC = 12.0`
 (wrapped by `backend.sh`'s 18s `timeout` and `SeerrService.qml`'s 20s
 `actionWatchdog`), then the panel re-polls (queueing the refresh if a poll is
 already in flight).
 
-`SeerrService.qml` attaches the polling `endpoint` (`lan` or `public`) and
-32-hex canonical `origin_id` digest to every displayed row and passes both to
-`backend.sh` on approve/decline. Both `poll.py`'s `act()` and `api()` require
-the explicit `endpoint` and 32-hex `origin_id` for every non-`GET` call (bare
-request IDs are refused with `missing endpoint origin`, never consulting
-`endpoint.json` or picking a destination from current configuration), verify
-that the pinned origin still matches the active configuration before touching
-the network (`endpoint changed` otherwise), send the `POST` to that single
-origin only (never failing over or retrying across configured origins on any
-error or uncertain result), require a positive ASCII decimal request ID, and
-require the POST response to be a JSON object with no `error`, the exact
-expected integer `id`, and the exact expected integer `status` (`2` for approve,
-`3` for decline) before reporting success. If the 20s `actionWatchdog` fires in
+`poll.py` formats all seasons (collapsing contiguous runs of 3+ seasons into
+ranges like `S1-S5` rather than dropping entries past `MAX_ITEMS`), marks items
+where TV seasons are malformed or exceed display bounds as `approvable: false`,
+and computes a 32-hex `request_hash` SHA-256 fingerprint over canonical request
+identity/scope (`id`, `status`, `type`, `tmdbId`, `is4k`, all `seasons`,
+`requestedBy`, `updatedAt`, `profileId`, `serverId`, `rootFolder`).
+`SeerrService.qml` attaches `endpoint`, `origin_id`, `approvable`, and
+`request_hash` to every row and passes `(id, endpoint, origin_id, request_hash)`
+to `backend.sh` (Panel disables inline approve when `approvable` is false). Both
+`poll.py`'s `act()` and `api()` require the explicit `endpoint` and 32-hex
+`origin_id` for every pinned call, and `act()` additionally requires a valid
+32-hex `request_hash` pre-network (`missing request fingerprint` / `invalid
+request fingerprint`). On the network, `act()` first re-fetches `GET
+/api/v1/request/<id>` on the same pinned `(endpoint, origin_id)` and aborts
+before `POST` if `status != 1` or `request_fingerprint(live) != request_hash`
+(`request changed`) or if an approved TV item's seasons are not completely
+displayable (`seasons not displayable`). Seerr's REST API does not offer a
+compare-and-swap parameter on `POST /approve`, so after `POST`, `act()` also
+verifies the returned object has no `error`, matching `id` and new `status`
+(`2`/`3`), and (on approve) matching `seasons`, `is4k`, and `media` identity,
+surfacing any concurrent mutation loudly as `approved request changed`. If the 20s `actionWatchdog` fires in
 QML, it marks the row timed out, clears `busyId`, stops the worker, and refreshes
 anyway because the server may have applied the action before the reply stalled.
 

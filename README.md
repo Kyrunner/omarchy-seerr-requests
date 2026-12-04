@@ -51,11 +51,15 @@ TLS verification before sending the API key and falls back cleanly to
 fails over: it is reported as `auth failed` from the first address that answers.
 Approve and decline POSTs never fail over across origins and never choose a
 destination from current configuration or cached state: every action (both from
-the widget and from the CLI) requires the exact `endpoint` (`lan` or `public`)
-and 32-hex `origin_id` digest returned by the poll, verifies it still matches
-the active configuration before sending the POST, and requires the server's
-response to confirm both the expected request `id` and its new `status` (`2`
-for approve, `3` for decline) before reporting success.
+the widget and from the CLI) requires the exact `endpoint` (`lan` or `public`),
+32-hex `origin_id` digest, and 32-hex `request_hash` state fingerprint returned
+by the poll, verifies the active origin and live request state (`GET
+/api/v1/request/<id>` status, seasons, `is4k`, media, requester, `updatedAt`, and
+target server/profile) still match before sending the POST (`request changed`
+otherwise), refuses inline approval when a TV request's seasons cannot all be
+shown (`seasons not displayable`), and verifies after the POST that the returned
+`id`, `status` (`2` for approve, `3` for decline), and approved scope (`seasons`,
+`is4k`, `media`) match what was reviewed (`approved request changed` otherwise).
 
 Then enable it:
 
@@ -131,21 +135,24 @@ config and never edits it, and it touches no other file on your system.
 directly over SSH:
 
 ```bash
-./backend.sh                                 # poll; prints the state as JSON (includes endpoint and origin_id)
-./backend.sh --notify                        # poll, and toast anything newly pending
-./backend.sh approve 140 lan <origin_id>     # approve request 140 on that polled endpoint/origin
-./backend.sh decline 140 lan <origin_id>     # decline request 140 on that polled endpoint/origin
+./backend.sh                                              # poll; prints the state as JSON (includes endpoint, origin_id, request_hash)
+./backend.sh --notify                                     # poll, and toast anything newly pending
+./backend.sh approve 140 lan <origin_id> <request_hash>   # approve request 140 matching that reviewed origin & state
+./backend.sh decline 140 lan <origin_id> <request_hash>   # decline request 140 matching that reviewed origin & state
 ```
 
-`approve` and `decline` require both the `endpoint` (`lan` or `public`) and the
-32-character hex `origin_id` from the poll output — a bare request ID is refused
-(`missing endpoint origin`) so a configuration or network change between reading
-the queue and acting can never modify a different Seerr instance.
-
-Failures are distinct on purpose — `not configured`, `bad config`, `unreachable`,
-`auth failed`, `tls verify failed`, `invalid response`, `missing endpoint origin`,
-`endpoint changed`, `poll timed out`, `timed out`, `http 500` — because a dead
-API key or broken server must never render as an empty queue.
+`approve` and `decline` require the `endpoint` (`lan` or `public`), the
+32-character hex `origin_id`, and the 32-character hex `request_hash` from the
+poll output — a bare request ID or missing fingerprint is refused pre-network
+(`missing endpoint origin` / `missing request fingerprint`), and a live request
+whose seasons, `is4k` flag, status, or target metadata changed since polling is
+aborted before `POST` (`request changed`). Failures are distinct on purpose —
+`not configured`, `bad config`, `unreachable`, `auth failed`, `tls verify
+failed`, `invalid response`, `missing endpoint origin`, `missing request
+fingerprint`, `invalid request fingerprint`, `endpoint changed`, `request
+changed`, `seasons not displayable`, `approved request changed`, `poll timed out`,
+`timed out`, `http 500` — because a dead API key or broken server must never
+render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 

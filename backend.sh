@@ -7,8 +7,8 @@
 #
 #   backend.sh                    poll; print state, update seen-set, no toasts
 #   backend.sh --notify           same, and notify-send anything newly pending
-#   backend.sh approve <id> <endpoint> <origin_id>  approve one request
-#   backend.sh decline <id> <endpoint> <origin_id>  decline one request
+#   backend.sh approve <id> <endpoint> <origin_id> <request_hash>  approve one request
+#   backend.sh decline <id> <endpoint> <origin_id> <request_hash>  decline one request
 #
 #   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan","origin_id":"..."}
 #   {"ok":false,"error":"not configured","pending":0,"requests":[]}   and a non-zero exit
@@ -122,9 +122,9 @@ PY
 
 # ---- dispatch ----------------------------------------------------------------
 # Polling and the approve/decline POSTs all go through poll.py. Every action
-# requires the explicit endpoint (`lan`/`public`) and 32-hex origin digest
-# returned by a poll (bare request IDs are refused) and never fails over to
-# another configured origin.
+# requires the explicit endpoint (`lan`/`public`), 32-hex origin digest, and
+# 32-hex request state fingerprint returned by a poll (bare request IDs or
+# stale/mutated requests are refused) and never fails over to another origin.
 # Credentials travel in the environment, never in argv.
 # Wrapped in GNU `timeout` (18s, kill after 2s) as an outer process backstop
 # above poll.py's 14s poll / 12s action deadlines and below QML's 20s watchdogs.

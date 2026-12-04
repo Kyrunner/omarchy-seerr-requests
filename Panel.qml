@@ -265,6 +265,9 @@ Panel {
                                                   && (modelData.endpoint === "lan" || modelData.endpoint === "public")
                                                   && typeof modelData.origin_id === "string"
                                                   && /^[0-9a-f]{32}$/.test(modelData.origin_id)
+                                                  && typeof modelData.request_hash === "string"
+                                                  && /^[0-9a-f]{32}$/.test(modelData.request_hash)
+              readonly property bool canApprove: validTarget && modelData.approvable !== false
               readonly property bool busy: validId && seerr.busyId > 0 && seerr.busyId === modelData.id
               readonly property bool failed: validId && seerr.failedId > 0 && seerr.failedId === modelData.id
               readonly property bool validWebUrl: typeof modelData.web_url === "string"
@@ -333,6 +336,7 @@ Panel {
                   textFormat: Text.PlainText
                   Layout.fillWidth: true
                   text: modelData.requested_by + " · " + root.fmtAge(modelData.created_at)
+                        + (modelData.is4k ? " · 4K" : "")
                         + (modelData.seasons ? " · " + modelData.seasons : "")
                   color: root.dim
                   font.family: root.fontFamily
@@ -356,11 +360,11 @@ Panel {
               PanelActionButton {
                 Layout.alignment: Qt.AlignVCenter
                 iconText: ""
-                tooltipText: "Approve"
+                tooltipText: row.canApprove ? "Approve" : "Open in Seerr to review all seasons"
                 foreground: root.dim
                 hoverColor: root.accent
-                enabled: seerr.busyId === 0 && row.validTarget
-                onClicked: seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id)
+                enabled: seerr.busyId === 0 && row.canApprove
+                onClicked: seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id, modelData.request_hash)
               }
 
               PanelActionButton {
@@ -370,7 +374,7 @@ Panel {
                 foreground: root.dim
                 hoverColor: root.urgent
                 enabled: seerr.busyId === 0 && row.validTarget
-                onClicked: seerr.decline(modelData.id, modelData.endpoint, modelData.origin_id)
+                onClicked: seerr.decline(modelData.id, modelData.endpoint, modelData.origin_id, modelData.request_hash)
               }
             }
           }

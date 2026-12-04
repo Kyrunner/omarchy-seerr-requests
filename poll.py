@@ -86,6 +86,7 @@ MAX_TITLES_CACHE = 500
 MAX_TITLE_LEN = 200
 MAX_REQUESTER_LEN = 100
 MAX_SEASONS_LEN = 80
+MAX_SEASONS_SCAN = 1000
 MAX_YEAR_LEN = 10
 MAX_CREATED_AT_LEN = 40
 MAX_NOTIFY_BODY_LEN = 300
@@ -94,6 +95,7 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
 _POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{1,128}$")
 _ORIGIN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_REQUEST_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 def die(msg):
@@ -1092,19 +1094,98 @@ def resolve_title(media_type, tmdb_id, titles):
     return entry
 
 
-def season_label(seasons):
-    """[{seasonNumber:2},{seasonNumber:3}] -> 'S2, S3'."""
+def canonical_seasons(seasons):
+    """Canonical representation of all requested seasons (never truncated at MAX_ITEMS)."""
+    if seasons is None:
+        return {"kind": "none", "numbers": [], "raw_count": 0, "malformed": False}
     if not isinstance(seasons, list):
-        return ""
+        return {"kind": "other", "numbers": [], "raw_count": 0, "malformed": True}
     nums = set()
-    for s in seasons[:MAX_ITEMS]:
+    malformed = len(seasons) > MAX_SEASONS_SCAN
+    for s in seasons[:MAX_SEASONS_SCAN]:
         if isinstance(s, dict):
             n = s.get("seasonNumber")
-            if isinstance(n, int) and not isinstance(n, bool):
+            if isinstance(n, int) and not isinstance(n, bool) and n >= 0:
                 nums.add(n)
+                continue
+        malformed = True
+    return {
+        "kind": "list",
+        "numbers": sorted(nums),
+        "raw_count": len(seasons),
+        "malformed": malformed,
+    }
+
+
+def format_season_label(seasons):
+    """Format canonical seasons and return (label, completely_represented)."""
+    info = canonical_seasons(seasons)
+    nums = info["numbers"]
     if not nums:
-        return ""
-    return _sanitize_text(", ".join("S%d" % n for n in sorted(nums)), MAX_SEASONS_LEN)
+        return "", not info["malformed"]
+    parts = []
+    start = end = nums[0]
+    for n in nums[1:]:
+        if n == end + 1:
+            end = n
+        else:
+            if end - start >= 2:
+                parts.append("S%d-S%d" % (start, end))
+            elif end > start:
+                parts.append("S%d, S%d" % (start, end))
+            else:
+                parts.append("S%d" % start)
+            start = end = n
+    if end - start >= 2:
+        parts.append("S%d-S%d" % (start, end))
+    elif end > start:
+        parts.append("S%d, S%d" % (start, end))
+    else:
+        parts.append("S%d" % start)
+    formatted = _CTRL_RE.sub(" ", ", ".join(parts)).strip()
+    fits = len(formatted) <= MAX_SEASONS_LEN
+    if not fits:
+        label = (formatted[: MAX_SEASONS_LEN - 1].rstrip(", ") + "…") if MAX_SEASONS_LEN > 1 else formatted[:1]
+    else:
+        label = formatted
+    return label, (fits and not info["malformed"])
+
+
+def season_label(seasons):
+    """[{seasonNumber:2},{seasonNumber:3}] -> 'S2, S3'; runs >=3 collapse to S1-S3."""
+    return format_season_label(seasons)[0]
+
+
+def request_fingerprint(r):
+    """32-hex SHA-256 digest of request scope and identity shown to the approver."""
+    if not isinstance(r, dict):
+        r = {}
+    media = r.get("media") if isinstance(r.get("media"), dict) else {}
+    by = r.get("requestedBy") if isinstance(r.get("requestedBy"), dict) else {}
+    raw_type = media.get("mediaType") or r.get("type") or "movie"
+    media_type = "tv" if raw_type == "tv" else "movie"
+    tmdb_raw = media.get("tmdbId")
+    tmdb_id = tmdb_raw if (isinstance(tmdb_raw, int) and not isinstance(tmdb_raw, bool)) else None
+    req_id = r.get("id")
+    req_status = r.get("status")
+    by_id = by.get("id")
+    by_name = by.get("displayName") or by.get("username") or ""
+    payload = {
+        "id": req_id if (isinstance(req_id, int) and not isinstance(req_id, bool)) else None,
+        "status": req_status if (isinstance(req_status, int) and not isinstance(req_status, bool)) else None,
+        "type": media_type,
+        "tmdb_id": tmdb_id,
+        "is4k": bool(r.get("is4k", False)),
+        "seasons": canonical_seasons(r.get("seasons")),
+        "requested_by_id": by_id if (isinstance(by_id, int) and not isinstance(by_id, bool)) else None,
+        "requested_by_name": by_name if isinstance(by_name, str) else "",
+        "updated_at": r.get("updatedAt") if isinstance(r.get("updatedAt"), str) else "",
+        "profile_id": r.get("profileId"),
+        "server_id": r.get("serverId"),
+        "root_folder": r.get("rootFolder") if isinstance(r.get("rootFolder"), str) else "",
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:32]
 
 
 def _format_notify_body(text):
@@ -1172,8 +1253,8 @@ def notify(items):
         _send_notification("%d more %s need approval" % (extra, noun))
 
 
-def act(verb, req_id, endpoint=None, origin_id=None):
-    """Approve or decline one request. Same JSON shape backend.sh always printed."""
+def act(verb, req_id, endpoint=None, origin_id=None, request_hash=None):
+    """Approve or decline one request after verifying live state matches request_hash."""
     def out(obj, code):
         _disarm_alarm()
         print(json.dumps(obj, separators=(",", ":")))
@@ -1197,10 +1278,41 @@ def act(verb, req_id, endpoint=None, origin_id=None):
         out({"ok": False, "error": "missing endpoint origin"}, 1)
     if not isinstance(origin_id, str) or not _ORIGIN_ID_RE.fullmatch(origin_id):
         out({"ok": False, "error": "invalid origin"}, 1)
+    if request_hash is None:
+        out({"ok": False, "error": "missing request fingerprint"}, 1)
+    if not isinstance(request_hash, str) or not _REQUEST_HASH_RE.fullmatch(request_hash):
+        out({"ok": False, "error": "invalid request fingerprint"}, 1)
 
     expected_id = int(req_id)
     _start_deadline(ACTION_DEADLINE_SEC)
     try:
+        # Re-fetch the live pending request on the pinned origin right before acting
+        # so edits (e.g. added/removed seasons via PUT /api/v1/request/:id) abort
+        # cleanly instead of approving scopes the reviewer never saw.
+        live = api(
+            "/api/v1/request/%d" % expected_id,
+            method="GET",
+            endpoint=endpoint,
+            origin_id=origin_id,
+        )
+        if not isinstance(live, dict) or not live or live.get("error"):
+            out({"ok": False, "error": "invalid response"}, 1)
+        live_id = live.get("id")
+        if isinstance(live_id, bool) or not isinstance(live_id, int) or live_id != expected_id:
+            out({"ok": False, "error": "invalid response"}, 1)
+        live_status = live.get("status")
+        if isinstance(live_status, bool) or not isinstance(live_status, int) or live_status != 1:
+            out({"ok": False, "error": "request changed"}, 1)
+        if request_fingerprint(live) != request_hash:
+            out({"ok": False, "error": "request changed"}, 1)
+        live_media = live.get("media") if isinstance(live.get("media"), dict) else {}
+        raw_live_type = live_media.get("mediaType") or live.get("type") or "movie"
+        live_type = "tv" if raw_live_type == "tv" else "movie"
+        if verb == "approve" and live_type == "tv":
+            _lbl, live_seasons_complete = format_season_label(live.get("seasons"))
+            if not live_seasons_complete:
+                out({"ok": False, "error": "seasons not displayable"}, 1)
+
         res = api(
             "/api/v1/request/%d/%s" % (expected_id, verb),
             method="POST",
@@ -1245,6 +1357,31 @@ def act(verb, req_id, endpoint=None, origin_id=None):
     ):
         out({"ok": False, "error": "invalid response"}, 1)
 
+    if verb == "approve":
+        # Detect a concurrent edit landing between pre-flight GET and POST.
+        live_seasons = canonical_seasons(live.get("seasons"))
+        if "seasons" in res:
+            if canonical_seasons(res.get("seasons")) != live_seasons:
+                out({"ok": False, "error": "approved request changed"}, 1)
+        elif live_type == "tv" and live_seasons["raw_count"] > 0:
+            out({"ok": False, "error": "invalid response"}, 1)
+        if "is4k" in res and bool(res.get("is4k")) != bool(live.get("is4k", False)):
+            out({"ok": False, "error": "approved request changed"}, 1)
+        res_media = res.get("media")
+        if isinstance(res_media, dict) and isinstance(live_media, dict):
+            res_tmdb = res_media.get("tmdbId")
+            live_tmdb = live_media.get("tmdbId")
+            if (
+                isinstance(res_tmdb, int) and not isinstance(res_tmdb, bool)
+                and isinstance(live_tmdb, int) and not isinstance(live_tmdb, bool)
+                and res_tmdb != live_tmdb
+            ):
+                out({"ok": False, "error": "approved request changed"}, 1)
+            res_mt = res_media.get("mediaType")
+            live_mt = live_media.get("mediaType")
+            if isinstance(res_mt, str) and isinstance(live_mt, str) and res_mt != live_mt:
+                out({"ok": False, "error": "approved request changed"}, 1)
+
     out({"ok": True, "id": expected_id, "action": verb}, 0)
 
 
@@ -1257,7 +1394,7 @@ def main():
     _LAST_ORIGIN_ID = None
 
     if len(sys.argv) > 1 and sys.argv[1] in ("approve", "decline"):
-        if len(sys.argv) > 5:
+        if len(sys.argv) > 6:
             print(json.dumps({"ok": False, "error": "unknown command"}, separators=(",", ":")))
             sys.exit(1)
         act(
@@ -1265,6 +1402,7 @@ def main():
             sys.argv[2] if len(sys.argv) > 2 else "",
             sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "" else None,
             sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] != "" else None,
+            sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] != "" else None,
         )
 
     _start_deadline(POLL_DEADLINE_SEC)
@@ -1338,13 +1476,18 @@ def main():
             ) or "someone"
             created_at = _sanitize_text(r.get("createdAt") or "", MAX_CREATED_AT_LEN)
 
+            seasons_text, seasons_complete = format_season_label(r.get("seasons"))
+
             out.append({
                 "id": raw_id,
                 "type": media_type,
                 "title": _sanitize_text(info["title"], MAX_TITLE_LEN) or ("Request #%d" % raw_id),
                 "year": _sanitize_text(info["year"], MAX_YEAR_LEN),
                 "poster": _validate_poster_url(info["poster"]),
-                "seasons": season_label(r.get("seasons")),
+                "seasons": seasons_text,
+                "is4k": bool(r.get("is4k", False)),
+                "approvable": (media_type != "tv") or seasons_complete,
+                "request_hash": request_fingerprint(r),
                 "requested_by": requester,
                 "created_at": created_at,
                 "web_url": web,

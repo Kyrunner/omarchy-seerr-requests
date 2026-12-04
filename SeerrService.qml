@@ -79,6 +79,10 @@ Item {
     return (typeof val === "string" && /^[0-9a-f]{32}$/.test(val)) ? val : ""
   }
 
+  function cleanRequestHash(val) {
+    return (typeof val === "string" && /^[0-9a-f]{32}$/.test(val)) ? val : ""
+  }
+
   function sanitizeItems(rawItems, ep, orig) {
     var out = []
     var safeEp = cleanEndpoint(ep)
@@ -95,6 +99,9 @@ Item {
         year: cleanText(it.year, 10),
         poster: cleanPoster(it.poster),
         seasons: cleanText(it.seasons, 80),
+        is4k: !!it.is4k,
+        approvable: it.approvable !== false,
+        request_hash: cleanRequestHash(it.request_hash),
         requested_by: cleanText(it.requested_by, 100) || "someone",
         created_at: cleanText(it.created_at, 40),
         web_url: cleanWebUrl(it.web_url),
@@ -271,7 +278,7 @@ Item {
     poll.running = true
   }
 
-  function act(verb, id, targetEndpoint, targetOrigin) {
+  function act(verb, id, targetEndpoint, targetOrigin, targetRequestHash) {
     if (action.running || busyId !== 0) return
     if (verb !== "approve" && verb !== "decline") return
     var numId = Number(id)
@@ -284,18 +291,25 @@ Item {
       svc.refresh()
       return
     }
+    var reqHash = cleanRequestHash(targetRequestHash)
+    if (!reqHash) {
+      failedId = numId
+      actionError = "missing request fingerprint"
+      svc.refresh()
+      return
+    }
     busyId = numId
     failedId = 0
     actionError = ""
     actionTimedOut = false
     actionHandled = false
-    action.command = ["bash", pluginDir + "/backend.sh", verb, String(numId), ep, orig]
+    action.command = ["bash", pluginDir + "/backend.sh", verb, String(numId), ep, orig, reqHash]
     actionWatchdog.restart()
     action.running = true
   }
 
-  function approve(id, targetEndpoint, targetOrigin) { act("approve", id, targetEndpoint, targetOrigin) }
-  function decline(id, targetEndpoint, targetOrigin) { act("decline", id, targetEndpoint, targetOrigin) }
+  function approve(id, targetEndpoint, targetOrigin, targetRequestHash) { act("approve", id, targetEndpoint, targetOrigin, targetRequestHash) }
+  function decline(id, targetEndpoint, targetOrigin, targetRequestHash) { act("decline", id, targetEndpoint, targetOrigin, targetRequestHash) }
 
   Readiness {
     id: readiness
