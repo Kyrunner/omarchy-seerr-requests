@@ -1191,8 +1191,10 @@ class HardeningTests(unittest.TestCase):
             self.assertLessEqual(len(item1["created_at"]), 40)
             self.assertEqual(item1["poster"], "")
             self.assertEqual(item1["web_url"], "")
-            # Cached item2 had evil poster in titles.json -> stripped!
+            self.assertIs(item1["approvable"], False)
+            # Cached item2 (movie without seasons) is approvable; evil poster stripped!
             self.assertEqual(item2["poster"], "")
+            self.assertIs(item2["approvable"], True)
 
             saved_titles = poll.load_json(poll.TITLES_FILE, {})
             self.assertLessEqual(len(saved_titles), 500)
@@ -1364,13 +1366,28 @@ assert.equal(badItems[0].approvable, true);
     def test_request_fingerprint_season_guard_and_races(self):
         # Live server simulation: list response includes extra keys (canRemove, profileName, media.seasons)
         # that detail response omits/changes -> request_fingerprint must match across list vs detail!
+        base_movie = {
+            "id": 7,
+            "status": 1,
+            "type": "movie",
+            "is4k": False,
+            "media": {"tmdbId": 555, "mediaType": "movie", "seasons": []},
+            "requestedBy": {"id": 2, "displayName": "requester", "permissions": 32},
+            "seasons": [],
+            "updatedAt": "2026-08-09T13:38:48.000Z",
+            "profileId": 3,
+            "serverId": 0,
+            "rootFolder": "/movies",
+            "canRemove": False,
+            "profileName": "HD",
+        }
         base_tv = {
             "id": 7,
             "status": 1,
             "type": "tv",
             "is4k": False,
-            "media": {"tmdbId": 555, "mediaType": "tv", "seasons": [{"seasonNumber": 1}]},
-            "requestedBy": {"id": 2, "displayName": "requester"},
+            "media": {"tmdbId": 556, "mediaType": "tv", "seasons": [{"seasonNumber": 1}]},
+            "requestedBy": {"id": 2, "displayName": "requester", "permissions": 32},
             "seasons": [{"seasonNumber": 1}],
             "updatedAt": "2026-08-09T13:38:48.000Z",
             "profileId": 3,
@@ -1379,11 +1396,17 @@ assert.equal(badItems[0].approvable, true);
             "canRemove": False,
             "profileName": "HD",
         }
-        state = {"list_item": dict(base_tv), "detail_item": None, "post_item": None}
-        state["detail_item"] = {
-            k: v for k, v in base_tv.items() if k not in ("canRemove", "profileName")
-        }
-        state["detail_item"]["media"] = {"tmdbId": 555, "mediaType": "tv"}
+        state = {"list_item": dict(base_movie), "detail_item": None, "post_item": None}
+
+        def set_item(item):
+            state["list_item"] = dict(item)
+            det = {k: v for k, v in item.items() if k not in ("canRemove", "profileName")}
+            media = dict(item.get("media") or {})
+            media.pop("seasons", None)
+            det["media"] = media
+            state["detail_item"] = det
+
+        set_item(base_movie)
         posts = []
         gets = []
 
@@ -1394,7 +1417,9 @@ assert.equal(badItems[0].approvable, true);
                     _send_json(self, 200, {"pending": 1})
                 elif self.path.startswith("/api/v1/request?"):
                     _send_json(self, 200, {"results": [state["list_item"]]})
-                elif self.path == "/api/v1/tv/555":
+                elif self.path == "/api/v1/movie/555":
+                    _send_json(self, 200, {"title": "Sample Film", "releaseDate": "2024-01-01"})
+                elif self.path == "/api/v1/tv/556":
                     _send_json(self, 200, {"name": "Sample Series", "firstAirDate": "2024-01-01"})
                 elif self.path == "/api/v1/request/7":
                     _send_json(self, 200, state["detail_item"])
@@ -1427,133 +1452,133 @@ assert.equal(badItems[0].approvable, true);
                 p = subprocess.run([os.path.join(PLUGIN_DIR, "backend.sh"), *args], env=env, capture_output=True, text=True, timeout=10)
                 return p.returncode, json.loads(p.stdout)
 
-            # 1. Poll request #7 (S1) and capture its fingerprint.
+            # 1. Standard movie request is approvable and emits valid 32-hex fingerprint matching detail response.
             rc, polled = run_sh("poll")
             self.assertEqual(rc, 0)
             row = polled["requests"][0]
-            self.assertEqual(row["seasons"], "S1")
             self.assertIs(row["approvable"], True)
             self.assertRegex(row["request_hash"], r"^[0-9a-f]{32}$")
             old_hash = row["request_hash"]
             ep, orig = polled["endpoint"], polled["origin_id"]
 
-            # 2. Mutate request #7 on server before approval -> every mutation MUST block pre-POST (0 POSTs).
+            # 2. Mutate movie request on server before approval -> every mutation blocks pre-POST (0 POSTs).
             mutations = [
-                {"seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}]},
                 {"is4k": True},
                 {"updatedAt": "2026-08-09T14:00:00.000Z"},
                 {"profileId": 9},
                 {"serverId": 2},
-                {"rootFolder": "/tv-alt"},
+                {"rootFolder": "/movies-alt"},
                 {"status": 2},
             ]
             for patch in mutations:
-                mutated = dict(state["detail_item"], **patch)
-                state["list_item"] = dict(mutated)
-                saved_det = state["detail_item"]
-                state["detail_item"] = mutated
+                saved_item = dict(state["list_item"])
+                set_item(dict(saved_item, **patch))
                 posts.clear()
                 rc_m, res_m = run_sh("approve", "7", ep, orig, old_hash)
                 self.assertEqual(rc_m, 1, patch)
                 self.assertFalse(res_m["ok"], patch)
                 self.assertEqual(res_m["error"], "request changed", (patch, res_m))
                 self.assertEqual(posts, [], "POST was sent despite pre-flight mutation: %r" % (patch,))
-                state["detail_item"] = saved_det
+                set_item(saved_item)
 
-            # Re-poll after adding Season 2 -> new UI string & new hash succeed cleanly.
-            mutated_s2 = dict(base_tv, seasons=[{"seasonNumber": 1}, {"seasonNumber": 2}])
-            state["list_item"] = dict(mutated_s2)
-            state["detail_item"] = {k: v for k, v in mutated_s2.items() if k not in ("canRemove", "profileName")}
-            state["detail_item"]["media"] = {"tmdbId": 555, "mediaType": "tv"}
-            rc, polled2 = run_sh("poll")
-            self.assertEqual(rc, 0)
-            self.assertEqual(polled2["requests"][0]["seasons"], "S1, S2")
-            new_hash = polled2["requests"][0]["request_hash"]
-            self.assertNotEqual(new_hash, old_hash)
+            # Matching fingerprint on standard movie request approves cleanly.
             posts.clear()
-            rc_ok, res_ok = run_sh("approve", "7", ep, orig, new_hash)
+            rc_ok, res_ok = run_sh("approve", "7", ep, orig, old_hash)
             self.assertEqual(rc_ok, 0, res_ok)
             self.assertEqual(res_ok, {"ok": True, "id": 7, "action": "approve"})
             self.assertEqual(posts, ["/api/v1/request/7/approve"])
 
-            # 3. Post-POST concurrent mutation race detection:
-            #    Pre-flight GET sees S1 (matching hash), POST returns status=2 with S1+S2 / is4k flip / omitted seasons.
-            state["list_item"] = dict(base_tv)
-            state["detail_item"] = {k: v for k, v in base_tv.items() if k not in ("canRemove", "profileName")}
-            state["detail_item"]["media"] = {"tmdbId": 555, "mediaType": "tv"}
-            s1_hash = poll.request_fingerprint(state["detail_item"])
+            # 3. Post-POST concurrent race detection on movie approval.
             for post_patch, want_err in (
-                ({"status": 2, "seasons": [{"seasonNumber": 1}, {"seasonNumber": 2}]}, "approved request changed"),
+                ({"status": 2, "seasons": [{"seasonNumber": 1}]}, "approved request changed"),
                 ({"status": 2, "is4k": True}, "approved request changed"),
-                ({"status": 2, "media": {"tmdbId": 999, "mediaType": "tv"}}, "approved request changed"),
+                ({"status": 2, "media": {"tmdbId": 999, "mediaType": "movie"}}, "approved request changed"),
             ):
                 state["post_item"] = dict(state["detail_item"], **post_patch)
-                rc_r, res_r = run_sh("approve", "7", ep, orig, s1_hash)
+                rc_r, res_r = run_sh("approve", "7", ep, orig, old_hash)
                 self.assertEqual(rc_r, 1, post_patch)
                 self.assertEqual(res_r["error"], want_err, (post_patch, res_r))
-
-            # TV approval response omitting "seasons" fails closed as invalid response.
-            omitted = dict(state["detail_item"], status=2)
-            omitted.pop("seasons", None)
-            state["post_item"] = omitted
-            rc_om, res_om = run_sh("approve", "7", ep, orig, s1_hash)
-            self.assertEqual(rc_om, 1)
-            self.assertEqual(res_om["error"], "invalid response", res_om)
             state["post_item"] = None
 
-            # 4. Complete season visibility (>50 seasons) & unpreviewable TV season gating:
-            # 4a. 60 contiguous seasons -> S1-S60 (approvable=True), mutating season 55 changes fingerprint!
-            s60 = [{"seasonNumber": n} for n in range(1, 61)]
-            item_60 = dict(base_tv, seasons=s60)
-            state["list_item"] = item_60
-            state["detail_item"] = {k: v for k, v in item_60.items() if k not in ("canRemove", "profileName")}
-            state["detail_item"]["media"] = {"tmdbId": 555, "mediaType": "tv"}
-            rc, poll_60 = run_sh("poll")
-            self.assertEqual(rc, 0)
-            row60 = poll_60["requests"][0]
-            self.assertEqual(row60["seasons"], "S1-S60")
-            self.assertIs(row60["approvable"], True)
-            h60 = row60["request_hash"]
-            # Drop season 55 (past MAX_ITEMS=50) -> hash MUST change and block approval!
-            item_59 = dict(item_60, seasons=[{"seasonNumber": n} for n in range(1, 61) if n != 55])
-            self.assertNotEqual(poll.request_fingerprint(item_59), h60)
+            # 4. ALL TV requests (including normal S1, 60 seasons S1-S60, >80 chars, and malformed seasons)
+            #    must leave approval to Seerr's native web UI (approvable=False, approve refused with 0 POSTs),
+            #    while decline still works and detects season mutations before POST!
+            for label, seasons_list, want_label in (
+                ("single season", [{"seasonNumber": 1}], "S1"),
+                ("two seasons", [{"seasonNumber": 1}, {"seasonNumber": 2}], "S1, S2"),
+                ("60 contiguous seasons", [{"seasonNumber": n} for n in range(1, 61)], "S1-S60"),
+                ("30 non-contiguous seasons", [{"seasonNumber": n * 2 + 1} for n in range(30)], None),
+                ("malformed season", [{"seasonNumber": "bad"}], ""),
+            ):
+                tv_item = dict(base_tv, seasons=seasons_list)
+                set_item(tv_item)
+                rc, poll_tv = run_sh("poll")
+                self.assertEqual(rc, 0, label)
+                row_tv = poll_tv["requests"][0]
+                if want_label is not None:
+                    self.assertEqual(row_tv["seasons"], want_label, label)
+                else:
+                    self.assertLessEqual(len(row_tv["seasons"]), poll.MAX_SEASONS_LEN)
+                    self.assertTrue(row_tv["seasons"].endswith("…"))
+                self.assertIs(row_tv["approvable"], False, label)
+                posts.clear()
+                rc_app, res_app = run_sh("approve", "7", ep, orig, row_tv["request_hash"])
+                self.assertEqual(rc_app, 1, label)
+                self.assertEqual(res_app["error"], "tv requests must be approved in Seerr", (label, res_app))
+                self.assertEqual(posts, [], "TV approve sent POST for %s!" % label)
 
-            # 4b. 30 non-contiguous odd seasons (>80 chars) -> approvable=False, approve refused pre-POST, decline allowed.
-            s_odd = [{"seasonNumber": n * 2 + 1} for n in range(30)]
-            item_odd = dict(base_tv, seasons=s_odd)
-            state["list_item"] = item_odd
-            state["detail_item"] = {k: v for k, v in item_odd.items() if k not in ("canRemove", "profileName")}
-            state["detail_item"]["media"] = {"tmdbId": 555, "mediaType": "tv"}
-            rc, poll_odd = run_sh("poll")
-            self.assertEqual(rc, 0)
-            row_odd = poll_odd["requests"][0]
-            self.assertIs(row_odd["approvable"], False)
-            self.assertLessEqual(len(row_odd["seasons"]), poll.MAX_SEASONS_LEN)
-            self.assertTrue(row_odd["seasons"].endswith("…"))
+            # Mutating season 55 (past MAX_ITEMS=50) changes request_hash and blocks even decline.
+            s60 = [{"seasonNumber": n} for n in range(1, 61)]
+            set_item(dict(base_tv, seasons=s60))
+            rc, poll_60 = run_sh("poll")
+            h60 = poll_60["requests"][0]["request_hash"]
+            set_item(dict(base_tv, seasons=[{"seasonNumber": n} for n in range(1, 61) if n != 55]))
             posts.clear()
-            rc_noapp, res_noapp = run_sh("approve", "7", ep, orig, row_odd["request_hash"])
-            self.assertEqual(rc_noapp, 1)
-            self.assertEqual(res_noapp["error"], "seasons not displayable")
+            rc_mut_dec, res_mut_dec = run_sh("decline", "7", ep, orig, h60)
+            self.assertEqual(rc_mut_dec, 1)
+            self.assertEqual(res_mut_dec["error"], "request changed")
             self.assertEqual(posts, [])
-            # Decline remains permitted with matching fingerprint.
-            rc_dec, res_dec = run_sh("decline", "7", ep, orig, row_odd["request_hash"])
+
+            # Unchanged TV decline succeeds cleanly.
+            posts.clear()
+            rc_dec, res_dec = run_sh("decline", "7", ep, orig, poll.request_fingerprint(state["detail_item"]))
             self.assertEqual(rc_dec, 0, res_dec)
             self.assertEqual(posts, ["/api/v1/request/7/decline"])
 
-            # 4c. Malformed season entry -> approvable=False, approve refused, decline allowed.
-            item_bad = dict(base_tv, seasons=[{"seasonNumber": "bad"}])
-            state["list_item"] = item_bad
-            state["detail_item"] = {k: v for k, v in item_bad.items() if k not in ("canRemove", "profileName")}
-            state["detail_item"]["media"] = {"tmdbId": 555, "mediaType": "tv"}
-            rc, poll_bad = run_sh("poll")
+            # 5. REQUEST_ADVANCED requester on a movie request -> approvable=False, approve refused pre-POST, decline allowed.
+            adv_movie = dict(
+                base_movie,
+                requestedBy={"id": 9, "displayName": "power-user", "permissions": 32 | 8192},
+            )
+            set_item(adv_movie)
+            rc, poll_adv = run_sh("poll")
             self.assertEqual(rc, 0)
-            row_bad = poll_bad["requests"][0]
-            self.assertIs(row_bad["approvable"], False)
+            row_adv = poll_adv["requests"][0]
+            self.assertIs(row_adv["approvable"], False)
             posts.clear()
-            rc_nb, res_nb = run_sh("approve", "7", ep, orig, row_bad["request_hash"])
-            self.assertEqual(rc_nb, 1)
-            self.assertEqual(res_nb["error"], "seasons not displayable")
+            rc_adv, res_adv = run_sh("approve", "7", ep, orig, row_adv["request_hash"])
+            self.assertEqual(rc_adv, 1)
+            self.assertEqual(res_adv["error"], "mutable requests must be approved in Seerr", res_adv)
             self.assertEqual(posts, [])
+            rc_adv_dec, res_adv_dec = run_sh("decline", "7", ep, orig, row_adv["request_hash"])
+            self.assertEqual(rc_adv_dec, 0, res_adv_dec)
+            self.assertEqual(posts, ["/api/v1/request/7/decline"])
+
+            # 6. Movie request with unexpected seasons or weird type -> approvable=False, approve refused pre-POST.
+            for bad_item in (
+                dict(base_movie, seasons=[{"seasonNumber": 1}]),
+                dict(base_movie, type="weird"),
+            ):
+                set_item(bad_item)
+                rc, poll_bad = run_sh("poll")
+                self.assertEqual(rc, 0)
+                row_bad = poll_bad["requests"][0]
+                self.assertIs(row_bad["approvable"], False)
+                posts.clear()
+                rc_bad, res_bad = run_sh("approve", "7", ep, orig, row_bad["request_hash"])
+                self.assertEqual(rc_bad, 1)
+                self.assertEqual(res_bad["error"], "request must be approved in Seerr", res_bad)
+                self.assertEqual(posts, [])
         finally:
             srv.shutdown()
             srv.server_close()

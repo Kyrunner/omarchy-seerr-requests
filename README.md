@@ -56,10 +56,15 @@ the widget and from the CLI) requires the exact `endpoint` (`lan` or `public`),
 by the poll, verifies the active origin and live request state (`GET
 /api/v1/request/<id>` status, seasons, `is4k`, media, requester, `updatedAt`, and
 target server/profile) still match before sending the POST (`request changed`
-otherwise), refuses inline approval when a TV request's seasons cannot all be
-shown (`seasons not displayable`), and verifies after the POST that the returned
-`id`, `status` (`2` for approve, `3` for decline), and approved scope (`seasons`,
-`is4k`, `media`) match what was reviewed (`approved request changed` otherwise).
+otherwise), leaves mutable requests (all TV requests — whose seasons a requester
+can edit while pending — plus non-movie requests and movie requests by users
+holding Seerr's `REQUEST_ADVANCED` permission bit) to Seerr's native web review
+flow (`approvable: false` in the widget, refused pre-POST in `poll.py` because
+Seerr's `POST /approve` has no server-side compare-and-swap precondition), and
+verifies after the POST that the returned `id`, `status` (`2` for approve, `3`
+for decline), and approved scope (`seasons`, `is4k`, `media`) match what was
+reviewed (`approved request changed` otherwise). `Decline` stays enabled
+in-widget for all request types.
 
 Then enable it:
 
@@ -74,7 +79,7 @@ omarchy plugin enable ky.seerr-requests
 | Bar | Seerr logo with a count badge — how many need approval. Hidden at zero. |
 | Bar, red `!` | Dimmed logo, red badge: something has been wrong for 45s straight. Open the popup, it names which. |
 | Click | Open the queue |
-| ✓ / ✗ | Approve / decline, in place |
+| ✓ / ✗ | Approve standard movie requests / decline any request, in place (TV & mutable requests approve in Seerr) |
 | Click a title | Open that request in Seerr |
 | Middle-click | Refresh now |
 | `r` in popup | Refresh now |
@@ -146,13 +151,15 @@ directly over SSH:
 poll output — a bare request ID or missing fingerprint is refused pre-network
 (`missing endpoint origin` / `missing request fingerprint`), and a live request
 whose seasons, `is4k` flag, status, or target metadata changed since polling is
-aborted before `POST` (`request changed`). Failures are distinct on purpose —
-`not configured`, `bad config`, `unreachable`, `auth failed`, `tls verify
-failed`, `invalid response`, `missing endpoint origin`, `missing request
-fingerprint`, `invalid request fingerprint`, `endpoint changed`, `request
-changed`, `seasons not displayable`, `approved request changed`, `poll timed out`,
-`timed out`, `http 500` — because a dead API key or broken server must never
-render as an empty queue.
+aborted before `POST` (`request changed`), and mutable requests (TV requests or
+`REQUEST_ADVANCED` requester edits) are left to Seerr's web UI for approval.
+Failures are distinct on purpose — `not configured`, `bad config`,
+`unreachable`, `auth failed`, `tls verify failed`, `invalid response`, `missing
+endpoint origin`, `missing request fingerprint`, `invalid request fingerprint`,
+`endpoint changed`, `request changed`, `tv requests must be approved in Seerr`,
+`mutable requests must be approved in Seerr`, `request must be approved in Seerr`,
+`approved request changed`, `poll timed out`, `timed out`, `http 500` — because
+a dead API key or broken server must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 

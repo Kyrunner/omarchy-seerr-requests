@@ -233,28 +233,36 @@ request state via a pinned `GET /api/v1/request/<id>` and then POST to
 already in flight).
 
 `poll.py` formats all seasons (collapsing contiguous runs of 3+ seasons into
-ranges like `S1-S5` rather than dropping entries past `MAX_ITEMS`), marks items
-where TV seasons are malformed or exceed display bounds as `approvable: false`,
-and computes a 32-hex `request_hash` SHA-256 fingerprint over canonical request
+ranges like `S1-S5` rather than dropping entries past `MAX_ITEMS`) and computes
+a 32-hex `request_hash` SHA-256 fingerprint over canonical request
 identity/scope (`id`, `status`, `type`, `tmdbId`, `is4k`, all `seasons`,
-`requestedBy`, `updatedAt`, `profileId`, `serverId`, `rootFolder`).
+`requestedBy`, `updatedAt`, `profileId`, `serverId`, `rootFolder`). Because
+Seerr's `POST /api/v1/request/<id>/approve` offers no server-side conditional or
+`If-Match` revision check, inline one-click `Approve` is restricted to standard
+movie requests (`type == "movie"`, empty/absent `seasons`, and requester without
+`REQUEST_ADVANCED`): all TV requests (whose seasons requesters can edit via
+`PUT /api/v1/request/:id`), non-movie requests, and `REQUEST_ADVANCED` movie
+requests are marked `approvable: false` (disabling inline Approve in `Panel.qml`
+so reviewers click through to Seerr's native web UI) and refused pre-POST in
+`poll.py:act()` (`tv requests must be approved in Seerr`, `mutable requests
+must be approved in Seerr`, or `request must be approved in Seerr`). `Decline`
+remains permitted for all pending requests.
+
 `SeerrService.qml` attaches `endpoint`, `origin_id`, `approvable`, and
 `request_hash` to every row and passes `(id, endpoint, origin_id, request_hash)`
-to `backend.sh` (Panel disables inline approve when `approvable` is false). Both
-`poll.py`'s `act()` and `api()` require the explicit `endpoint` and 32-hex
-`origin_id` for every pinned call, and `act()` additionally requires a valid
-32-hex `request_hash` pre-network (`missing request fingerprint` / `invalid
-request fingerprint`). On the network, `act()` first re-fetches `GET
-/api/v1/request/<id>` on the same pinned `(endpoint, origin_id)` and aborts
-before `POST` if `status != 1` or `request_fingerprint(live) != request_hash`
-(`request changed`) or if an approved TV item's seasons are not completely
-displayable (`seasons not displayable`). Seerr's REST API does not offer a
-compare-and-swap parameter on `POST /approve`, so after `POST`, `act()` also
-verifies the returned object has no `error`, matching `id` and new `status`
-(`2`/`3`), and (on approve) matching `seasons`, `is4k`, and `media` identity,
-surfacing any concurrent mutation loudly as `approved request changed`. If the 20s `actionWatchdog` fires in
-QML, it marks the row timed out, clears `busyId`, stops the worker, and refreshes
-anyway because the server may have applied the action before the reply stalled.
+to `backend.sh`. Both `poll.py`'s `act()` and `api()` require the explicit
+`endpoint` and 32-hex `origin_id` for every pinned call, and `act()`
+additionally requires a valid 32-hex `request_hash` pre-network (`missing
+request fingerprint` / `invalid request fingerprint`). On the network, `act()`
+first re-fetches `GET /api/v1/request/<id>` on the same pinned `(endpoint,
+origin_id)`, aborts before `POST` if `status != 1` or `request_fingerprint(live)
+!= request_hash` (`request changed`) or (for `approve`) if `_approval_block_reason(live)`
+is non-empty, and after `POST` verifies the returned object has no `error`,
+matching `id` and new `status` (`2`/`3`), and (on approve) matching `seasons`,
+`is4k`, and `media` identity (`approved request changed`). If the 20s
+`actionWatchdog` fires in QML, it marks the row timed out, clears `busyId`,
+stops the worker, and refreshes anyway because the server may have applied the
+action before the reply stalled.
 
 The row shows working state during the call and surfaces the error inline on
 failure. It does not optimistically remove the row — an approve that silently

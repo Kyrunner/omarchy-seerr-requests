@@ -97,6 +97,12 @@ _POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{
 _ORIGIN_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _REQUEST_HASH_RE = re.compile(r"^[0-9a-f]{32}$")
 
+# Seerr Permission bitflags (server/lib/permissions.ts) used to identify
+# requesters allowed to modify request server/profile/rootFolder via PUT.
+_PERM_ADMIN = 2
+_PERM_MANAGE_REQUESTS = 16
+_PERM_REQUEST_ADVANCED = 8192
+
 
 def die(msg):
     _disarm_alarm()
@@ -1188,6 +1194,38 @@ def request_fingerprint(r):
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
+def _approval_block_reason(r):
+    """Return a refusal reason when a pending request may be mutated via Seerr PUT.
+
+    Seerr's POST /api/v1/request/<id>/approve has no conditional/If-Match check.
+    Leave TV requests (whose seasons can be edited before approval), non-movie/
+    unusual-season requests, and movie requests from REQUEST_ADVANCED users to
+    Seerr's native web review flow.
+    """
+    if not isinstance(r, dict):
+        return "request must be approved in Seerr"
+    media = r.get("media") if isinstance(r.get("media"), dict) else {}
+    req_type = r.get("type")
+    media_type = media.get("mediaType")
+    if req_type == "tv" or media_type == "tv":
+        return "tv requests must be approved in Seerr"
+    if req_type != "movie" or media_type not in (None, "", "movie"):
+        return "request must be approved in Seerr"
+    s_info = canonical_seasons(r.get("seasons"))
+    if s_info["malformed"] or s_info["raw_count"] > 0 or s_info["numbers"]:
+        return "request must be approved in Seerr"
+    by = r.get("requestedBy") if isinstance(r.get("requestedBy"), dict) else {}
+    perms = by.get("permissions")
+    if (
+        isinstance(perms, int)
+        and not isinstance(perms, bool)
+        and (perms & _PERM_REQUEST_ADVANCED)
+        and not (perms & (_PERM_ADMIN | _PERM_MANAGE_REQUESTS))
+    ):
+        return "mutable requests must be approved in Seerr"
+    return None
+
+
 def _format_notify_body(text):
     """Strip control chars/newlines, escape markup, and cap to MAX_NOTIFY_BODY_LEN."""
     clean = _sanitize_text(text, MAX_NOTIFY_BODY_LEN)
@@ -1308,10 +1346,10 @@ def act(verb, req_id, endpoint=None, origin_id=None, request_hash=None):
         live_media = live.get("media") if isinstance(live.get("media"), dict) else {}
         raw_live_type = live_media.get("mediaType") or live.get("type") or "movie"
         live_type = "tv" if raw_live_type == "tv" else "movie"
-        if verb == "approve" and live_type == "tv":
-            _lbl, live_seasons_complete = format_season_label(live.get("seasons"))
-            if not live_seasons_complete:
-                out({"ok": False, "error": "seasons not displayable"}, 1)
+        if verb == "approve":
+            block_reason = _approval_block_reason(live)
+            if block_reason is not None:
+                out({"ok": False, "error": block_reason}, 1)
 
         res = api(
             "/api/v1/request/%d/%s" % (expected_id, verb),
@@ -1476,7 +1514,7 @@ def main():
             ) or "someone"
             created_at = _sanitize_text(r.get("createdAt") or "", MAX_CREATED_AT_LEN)
 
-            seasons_text, seasons_complete = format_season_label(r.get("seasons"))
+            seasons_text, _seasons_complete = format_season_label(r.get("seasons"))
 
             out.append({
                 "id": raw_id,
@@ -1486,7 +1524,7 @@ def main():
                 "poster": _validate_poster_url(info["poster"]),
                 "seasons": seasons_text,
                 "is4k": bool(r.get("is4k", False)),
-                "approvable": (media_type != "tv") or seasons_complete,
+                "approvable": _approval_block_reason(r) is None,
                 "request_hash": request_fingerprint(r),
                 "requested_by": requester,
                 "created_at": created_at,

@@ -360,9 +360,12 @@ Panel {
               PanelActionButton {
                 Layout.alignment: Qt.AlignVCenter
                 iconText: ""
-                tooltipText: row.canApprove ? "Approve" : "Open in Seerr to review all seasons"
+                tooltipText: row.canApprove
+                             ? "Approve"
+                             : (modelData.type === "tv" ? "Approve TV requests in Seerr" : "Approve in Seerr")
                 foreground: root.dim
                 hoverColor: root.accent
+                opacity: row.canApprove ? 1.0 : 0.35
                 enabled: seerr.busyId === 0 && row.canApprove
                 onClicked: seerr.approve(modelData.id, modelData.endpoint, modelData.origin_id, modelData.request_hash)
               }
