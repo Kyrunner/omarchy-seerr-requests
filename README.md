@@ -20,7 +20,7 @@ Create `~/.config/omarchy-seerr/config.json`:
 
 ```json
 {
-  "url": "http://192.168.1.10:5055",
+  "url": "https://seerr.lan.example.com",
   "api_key": "PASTE_KEY_HERE",
   "web_base": "https://seerr.example.com",
   "public_url": "https://seerr.example.com"
@@ -34,18 +34,21 @@ stay exactly as written. Get the key from Settings → General → API Key in Se
 
 | Key | Meaning |
 |-----|---------|
-| `url` | API endpoint. Keep this on the LAN; it is polled all day. |
+| `url` | Primary API endpoint (LAN or loopback; polled all day). Must be verified `https://` for any non-loopback address — plain `http://` is permitted only for loopback (`127.0.0.0/8`, `::1`), enforced on the socket before the API key is sent. For a single public endpoint, set `url` to it and omit `public_url`. |
 | `api_key` | Seerr API key. Needs approve/decline rights. |
 | `web_base` | Address used only for browser links, so a click works away from home. Defaults to `url`. |
-| `public_url` | Optional. API address used only when `url` is unreachable, so the widget keeps working away from home. `public_url` must be `https://`, and plain `http://` in `url` is allowed only when the actual connected address is private or loopback (enforced on the socket before the key is sent); redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each poll is bounded by a 15s whole-poll deadline (with a 20s watchdog in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
+| `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` (non-loopback) and `public_url` enforce TLS 1.2+ with CA chain and hostname verification (install any private/LAN CA into the system trust store, e.g. `trust anchor`); redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each poll is bounded by a 15s whole-poll deadline (with a 20s watchdog in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
 
 With a public address, the LAN one is tried first and the public one only on
 failure. That order matters: this widget polls all day, and pointing that at a
 public edge with a rate limiter or an IP-ban daemon is how you lock yourself out
 of your own server. After a fallback it stays on the public endpoint for 10
 minutes, then re-probes the LAN — so coming home restores the fast path on its
-own. The popup shows `remote` while on that path. A wrong API key never fails
-over: it is reported as `auth failed` from the first address that answers.
+own. Because unattended non-loopback endpoints require verified HTTPS (never
+plain HTTP to private LAN IPs), automatic re-probing on another network fails
+TLS verification before sending the API key and falls back cleanly to
+`public_url`. The popup shows `remote` while on that path. A wrong API key never
+fails over: it is reported as `auth failed` from the first address that answers.
 
 Then enable it:
 
@@ -120,8 +123,8 @@ directly over SSH:
 ```
 
 Failures are distinct on purpose — `not configured`, `unreachable`,
-`auth failed`, `http 500` — because a dead API key must never render as an
-empty queue.
+`auth failed`, `tls verify failed`, `http 500` — because a dead API key must
+never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 

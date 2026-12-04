@@ -14,8 +14,8 @@
 #   {"ok":false,"error":"not configured","pending":0,"requests":[]}   and a non-zero exit
 #
 # Config: ~/.config/omarchy-seerr/config.json
-#   {"url":"http://host:5056","api_key":"...","web_base":"https://js.example.com",
-#    "public_url":"https://js.example.com"}
+#   {"url":"https://seerr.lan.example.com","api_key":"...","web_base":"https://seerr.example.com",
+#    "public_url":"https://seerr.example.com"}
 set -uo pipefail
 
 CFG="${OMARCHY_SEERR_CONFIG:-$HOME/.config/omarchy-seerr/config.json}"

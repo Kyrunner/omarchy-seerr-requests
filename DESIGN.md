@@ -33,14 +33,19 @@ README.md         setup and behavior
 
 ```json
 {
-  "url": "http://192.168.1.10:5055",
+  "url": "https://seerr.lan.example.com",
   "api_key": "...",
   "web_base": "https://seerr.example.com",
   "public_url": "https://seerr.example.com"
 }
 ```
 
-`url` is the LAN API path used for polling. `web_base` is only used to build
+`url` is the primary API path used for polling. All unattended non-loopback
+endpoints require verified HTTPS (TLS 1.2+ with CA chain and hostname
+verification); plain `http://` is permitted only for loopback (`127.0.0.0/8`,
+`::1`), enforced on the socket before `X-Api-Key` is written so automatic LAN
+re-probing can never leak the API key to a different device sharing a private IP
+on another network. `web_base` is only used to build
 browser links, so a click lands somewhere reachable away from home instead of a
 LAN address. Falls back to `url` when unset — same split as the Jellyfin plugin.
 

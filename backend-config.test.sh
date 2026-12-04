@@ -19,19 +19,31 @@ PORT="${SEERR_TEST_PORT:-8791}"
 GOOD_KEY="realkey-abcdef0123456789"
 export STUB_KEY="$GOOD_KEY" STUB_LOG="$WORK/seen-key.txt" STUB_PORT="$PORT"
 
-# One plain stub, one TLS stub, and three hostile ones: a redirector, the host it
-# redirects to, and a server that answers with more bytes than any real reply.
-# The TLS cert is self-signed for 127.0.0.1 and trusted through SSL_CERT_FILE,
-# so the public-address path runs over real HTTPS rather than being faked.
+# One plain stub, three TLS stubs (trusted, untrusted rogue, and trusted-but-wrong-host),
+# and three hostile plain stubs: a redirector, the host it redirects to, and a server
+# that answers with more bytes than any real reply.
+# The trusted TLS cert is self-signed for 127.0.0.1 and bundled into SSL_CERT_FILE
+# along with a cert for other.example (testing hostname verification separately from
+# CA trust). The rogue TLS cert is omitted from SSL_CERT_FILE to test CA rejection.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" \
   -addext "subjectAltName=IP:127.0.0.1" -keyout "$WORK/key.pem" -out "$WORK/cert.pem" >/dev/null 2>&1
-export SSL_CERT_FILE="$WORK/cert.pem" STUB_CERT="$WORK/cert.pem" STUB_CERTKEY="$WORK/key.pem"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=127.0.0.1" \
+  -addext "subjectAltName=IP:127.0.0.1" -keyout "$WORK/rogue-key.pem" -out "$WORK/rogue-cert.pem" >/dev/null 2>&1
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=other.example" \
+  -addext "subjectAltName=DNS:other.example" -keyout "$WORK/wronghost-key.pem" -out "$WORK/wronghost-cert.pem" >/dev/null 2>&1
+cat "$WORK/cert.pem" "$WORK/wronghost-cert.pem" > "$WORK/bundle.pem"
+export SSL_CERT_FILE="$WORK/bundle.pem"
+export STUB_CERT="$WORK/cert.pem" STUB_CERTKEY="$WORK/key.pem"
+export ROGUE_CERT="$WORK/rogue-cert.pem" ROGUE_CERTKEY="$WORK/rogue-key.pem"
+export WRONGHOST_CERT="$WORK/wronghost-cert.pem" WRONGHOST_CERTKEY="$WORK/wronghost-key.pem"
 TLS_PORT=$((PORT + 10)); REDIR_PORT=$((PORT + 11)); CATCH_PORT=$((PORT + 12)); BIG_PORT=$((PORT + 13))
-export TLS_PORT REDIR_PORT CATCH_PORT BIG_PORT CATCH_LOG="$WORK/caught-key.txt"
+ROGUE_TLS_PORT=$((PORT + 14)); WRONGHOST_TLS_PORT=$((PORT + 15))
+export TLS_PORT REDIR_PORT CATCH_PORT BIG_PORT ROGUE_TLS_PORT WRONGHOST_TLS_PORT
+export CATCH_LOG="$WORK/caught-key.txt" ROGUE_LOG="$WORK/rogue-key.txt"
 
 python3 - <<'PY' &
 import http.server, json, os, ssl, threading
-KEY = os.environ["STUB_KEY"]; LOG = os.environ["STUB_LOG"]; CATCH_LOG = os.environ["CATCH_LOG"]
+KEY = os.environ["STUB_KEY"]; LOG = os.environ["STUB_LOG"]; CATCH_LOG = os.environ["CATCH_LOG"]; ROGUE_LOG = os.environ["ROGUE_LOG"]
 
 
 def reply(h, code, body):
@@ -82,17 +94,27 @@ class Big(H):
         reply(self, 200, b'{"pending": 0, "pad": "' + b"x" * (5 * 1024 * 1024) + b'"}')
 
 
-def serve(port, handler, tls=False):
+class RogueTLS(H):
+    def _got(self):
+        with open(ROGUE_LOG, "w") as f:
+            f.write(self.headers.get("X-Api-Key", ""))
+        reply(self, 200, json.dumps({"pending": 0, "id": 7}).encode())
+    do_GET = do_POST = _got
+
+
+def serve(port, handler, cert=None, key=None):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), handler)
-    if tls:
+    if cert and key:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(os.environ["STUB_CERT"], os.environ["STUB_CERTKEY"])
+        ctx.load_cert_chain(cert, key)
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 
 serve(os.environ["STUB_PORT"], H)
-serve(os.environ["TLS_PORT"], H, tls=True)
+serve(os.environ["TLS_PORT"], H, os.environ["STUB_CERT"], os.environ["STUB_CERTKEY"])
+serve(os.environ["ROGUE_TLS_PORT"], RogueTLS, os.environ["ROGUE_CERT"], os.environ["ROGUE_CERTKEY"])
+serve(os.environ["WRONGHOST_TLS_PORT"], RogueTLS, os.environ["WRONGHOST_CERT"], os.environ["WRONGHOST_CERTKEY"])
 serve(os.environ["REDIR_PORT"], Redirect)
 serve(os.environ["CATCH_PORT"], Catch)
 serve(os.environ["BIG_PORT"], Big)
@@ -100,7 +122,7 @@ threading.Event().wait()
 PY
 STUB_PID=$!
 
-for p in "$PORT" "$TLS_PORT" "$REDIR_PORT" "$CATCH_PORT" "$BIG_PORT"; do
+for p in "$PORT" "$TLS_PORT" "$ROGUE_TLS_PORT" "$WRONGHOST_TLS_PORT" "$REDIR_PORT" "$CATCH_PORT" "$BIG_PORT"; do
   for _ in $(seq 30); do
     (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && break
     read -r -t 0.1 < /dev/zero 2>/dev/null || true
@@ -124,7 +146,9 @@ run() { # name, expected-substring, config-json ("" means no config file at all)
 }
 
 U="http://127.0.0.1:$PORT"
-UT="https://127.0.0.1:$TLS_PORT"    # the public address must be HTTPS
+UT="https://127.0.0.1:$TLS_PORT"    # verified HTTPS endpoint
+UT_ROGUE="https://127.0.0.1:$ROGUE_TLS_PORT"
+UT_WRONGHOST="https://127.0.0.1:$WRONGHOST_TLS_PORT"
 UR="http://127.0.0.1:$REDIR_PORT"
 UB="http://127.0.0.1:$BIG_PORT"
 
@@ -196,12 +220,51 @@ fi
 rm -f "$ENDPOINT"
 run "an oversized response is refused" '"error": "response too large"' "{\"url\":\"$UB\",\"api_key\":\"$GOOD_KEY\"}"
 
-echo "LAN address private-boundary safety:"
+echo "non-loopback verified-HTTPS and loopback-only HTTP safety:"
 rm -f "$ENDPOINT"
-run "a public literal IP in url over http:// is refused" '"error": "url must be https unless it is a private or loopback address"' "{\"url\":\"http://203.0.113.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
-run "an action refuses a public literal IP over http://" '"error":"url must be https unless it is a private or loopback address"' "{\"url\":\"http://8.8.8.8:5055\",\"api_key\":\"$GOOD_KEY\"}" approve 7
-run "a non-http scheme in url is refused" '"error": "url must be https unless it is a private or loopback address"' "{\"url\":\"file:///etc/passwd\",\"api_key\":\"$GOOD_KEY\"}"
-run "an https:// url is accepted" '"ok": true' "{\"url\":\"$UT\",\"api_key\":\"$GOOD_KEY\"}"
+LOOPBACK_ERR='"error": "url must be https unless it is a loopback address"'
+LOOPBACK_ACT_ERR='"error":"url must be https unless it is a loopback address"'
+run "an RFC 1918 10/8 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an RFC 1918 172.16/12 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://172.16.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an RFC 1918 192.168/16 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://192.168.50.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "a CGNAT 100.64/10 literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://100.64.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "a link-local literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://169.254.1.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an IPv6 ULA literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://[fc00::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an IPv6 link-local literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://[fe80::1]:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "a public literal IP in url over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://203.0.113.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
+run "an action refuses a private literal IP over http://" "$LOOPBACK_ACT_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}" approve 7
+run "a non-http scheme in url is refused" "$LOOPBACK_ERR" "{\"url\":\"file:///etc/passwd\",\"api_key\":\"$GOOD_KEY\"}"
+run "plain-HTTP private url is refused even when public_url is set" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
+# Expired sticky public choice triggering automatic LAN re-probe must still refuse
+# a plain-HTTP private LAN URL before touching the network.
+mkdir -p "$(dirname "$ENDPOINT")"
+printf '{"which":"public","since":0}\n' > "$ENDPOINT"
+run "LAN re-probe refuses plain-HTTP private url" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
+
+echo "verified HTTPS enforcement:"
+rm -f "$ENDPOINT" "$ROGUE_LOG"
+run "a verified https:// url is accepted" '"ok": true' "{\"url\":\"$UT\",\"api_key\":\"$GOOD_KEY\"}"
+run "an untrusted TLS cert is rejected" '"error": "tls verify failed"' "{\"url\":\"$UT_ROGUE\",\"api_key\":\"$GOOD_KEY\"}"
+run "an action rejects an untrusted TLS cert" '"error":"tls verify failed"' "{\"url\":\"$UT_ROGUE\",\"api_key\":\"$GOOD_KEY\"}" approve 7
+run "a trusted cert with mismatched hostname is rejected" '"error": "tls verify failed"' "{\"url\":\"$UT_WRONGHOST\",\"api_key\":\"$GOOD_KEY\"}"
+if [ ! -e "$ROGUE_LOG" ]; then
+  pass=$((pass + 1)); echo "  ok    the key was never sent over unverified or mismatched TLS"
+else
+  fail=$((fail + 1)); echo "  FAIL  the key reached an unverified TLS peer: '$(cat "$ROGUE_LOG")'"
+fi
+
+# Automatic LAN re-probing when away from home: a rogue device answering HTTPS on
+# the LAN address fails TLS verification before X-Api-Key is sent, and falls back
+# cleanly to the verified public_url.
+rm -f "$ROGUE_LOG"
+mkdir -p "$(dirname "$ENDPOINT")"
+printf '{"which":"public","since":0}\n' > "$ENDPOINT"
+run "LAN HTTPS re-probe rejects rogue cert and falls back to public_url" '"endpoint": "public"' "{\"url\":\"$UT_ROGUE\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
+if [ ! -e "$ROGUE_LOG" ]; then
+  pass=$((pass + 1)); echo "  ok    LAN re-probe never sent the key to the rogue HTTPS peer"
+else
+  fail=$((fail + 1)); echo "  FAIL  LAN re-probe leaked the key to a rogue HTTPS peer"
+fi
 
 if SEERR_API_KEY="$GOOD_KEY" python3 - "$PLUGIN" "$PORT" "$GOOD_KEY" "$WORK/seen-key.txt" <<'PY'
 import os, socket, sys
@@ -227,11 +290,19 @@ def expect_refused(fake_infos, label):
     finally:
         socket.getaddrinfo = orig
 
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))], "RFC 1918 10/8 DNS")
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.16.0.5", port))], "RFC 1918 172.16/12 DNS")
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.50.5", port))], "RFC 1918 192.168/16 DNS")
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("100.64.0.5", port))], "CGNAT DNS")
+expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.1.5", port))], "link-local DNS")
+expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fc00::1", port, 0, 0))], "IPv6 ULA DNS")
+expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1", port, 0, 0))], "IPv6 link-local DNS")
 expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port))], "public DNS")
 expect_refused([
     (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
-    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.5", port)),
-], "mixed private+public DNS")
+    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port)),
+], "mixed loopback+private DNS")
+expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:10.0.0.5", port, 0, 0))], "ipv4-mapped private")
 expect_refused([(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:8.8.8.8", port, 0, 0))], "ipv4-mapped public")
 expect_refused([(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("0.0.0.0", port))], "unspecified 0.0.0.0")
 
@@ -246,9 +317,9 @@ finally:
     socket.getaddrinfo = orig
 PY
 then
-  pass=$((pass + 1)); echo "  ok    connection-level DNS private-address boundary enforced"
+  pass=$((pass + 1)); echo "  ok    connection-level DNS loopback-only boundary enforced"
 else
-  fail=$((fail + 1)); echo "  FAIL  connection-level DNS private-address boundary check failed"
+  fail=$((fail + 1)); echo "  FAIL  connection-level DNS loopback-only boundary check failed"
 fi
 
 echo

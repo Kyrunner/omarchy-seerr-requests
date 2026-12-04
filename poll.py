@@ -26,6 +26,7 @@ import ipaddress
 import json
 import os
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -118,50 +119,44 @@ def _effective_timeout(timeout):
     return rem if timeout is None else min(timeout, rem)
 
 
-# Loopback, RFC 1918, link-local, carrier-grade NAT (overlay VPNs) and IPv6 ULA.
-# Spelled out rather than ipaddress.is_private, which also covers reserved,
-# unspecified and documentation ranges.
-_PRIVATE_NETS = (
+# Plain HTTP is permitted only for loopback (127.0.0.0/8 and ::1/128). Private
+# LAN ranges (RFC 1918, link-local, CGNAT, IPv6 ULA) are intentionally excluded:
+# an unattended poll or LAN re-probe on another network could otherwise send the
+# reusable API key in cleartext to a different device sharing that private IP.
+_LOOPBACK_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
 )
 
-_HTTP_PRIVATE_MSG = "url must be https unless it is a private or loopback address"
+_HTTP_LOOPBACK_MSG = "url must be https unless it is a loopback address"
 
 
-def _is_private_ip(addr):
-    """True when addr is a private, link-local, or loopback IP address."""
+def _is_loopback_ip(addr):
+    """True when addr is a loopback IP address (127.0.0.0/8 or ::1)."""
     try:
         ip = ipaddress.ip_address(addr.split("%", 1)[0]) if isinstance(addr, str) else addr
     except ValueError:
         return False
     if getattr(ip, "ipv4_mapped", None) is not None:
         ip = ip.ipv4_mapped
-    return any(ip.version == net.version and ip in net for net in _PRIVATE_NETS)
+    return any(ip.version == net.version and ip in net for net in _LOOPBACK_NETS)
 
 
-class _PrivateHTTPConnection(http.client.HTTPConnection):
-    """Plain HTTP connection restricted to private or loopback IP addresses.
+class _LoopbackHTTPConnection(http.client.HTTPConnection):
+    """Plain HTTP connection restricted strictly to loopback IP addresses.
 
-    Resolves the host once, requires every returned IP to be private/loopback,
-    connects directly to that verified sockaddr (eliminating DNS-rebinding
-    TOCTOU), and checks getpeername() before returning so X-Api-Key is never
-    written to a public peer.
+    Resolves the host once, requires every returned IP to be loopback, connects
+    directly to that verified sockaddr (eliminating DNS-rebinding TOCTOU), and
+    checks getpeername() before returning so X-Api-Key is never written over
+    plain HTTP to any non-loopback peer.
     """
 
     def connect(self):
         if self._tunnel_host:
             raise EndpointRefused("http proxy tunnel is not allowed")
         infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
-        if not infos or not all(_is_private_ip(info[4][0]) for info in infos):
-            raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        if not infos or not all(_is_loopback_ip(info[4][0]) for info in infos):
+            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
         last_err = None
         for af, socktype, proto, _canonname, sockaddr in infos:
             sock = None
@@ -174,8 +169,8 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                 if self.source_address:
                     sock.bind(self.source_address)
                 sock.connect(sockaddr)
-                if not _is_private_ip(sock.getpeername()[0]):
-                    raise EndpointRefused(_HTTP_PRIVATE_MSG)
+                if not _is_loopback_ip(sock.getpeername()[0]):
+                    raise EndpointRefused(_HTTP_LOOPBACK_MSG)
                 try:
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except OSError:
@@ -199,20 +194,45 @@ class _PrivateHTTPConnection(http.client.HTTPConnection):
                     sock.close()
         if last_err is not None:
             raise last_err
-        raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
 
 
-class _PrivateHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the private-address boundary on every plain-HTTP connection."""
+class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
+    """Enforce the loopback-only boundary on every plain-HTTP connection."""
 
     def http_open(self, req):
         if req.has_proxy():
             raise EndpointRefused("http cannot use a proxy")
-        return self.do_open(_PrivateHTTPConnection, req)
+        return self.do_open(_LoopbackHTTPConnection, req)
+
+
+_TLS_CACHE = (None, None)
+
+
+def _tls_context():
+    """Verified TLS 1.2+ context using the system trust store (or SSL_CERT_FILE/DIR)."""
+    global _TLS_CACHE
+    key = (os.environ.get("SSL_CERT_FILE"), os.environ.get("SSL_CERT_DIR"))
+    if _TLS_CACHE[0] != key or _TLS_CACHE[1] is None:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        _TLS_CACHE = (key, ctx)
+    return _TLS_CACHE[1]
+
+
+class _VerifiedHTTPSHandler(urllib.request.HTTPSHandler):
+    """Enforce verified TLS (CA chain + hostname check) on every HTTPS connection."""
+
+    def https_open(self, req):
+        return self.do_open(
+            http.client.HTTPSConnection, req, context=_tls_context()
+        )
 
 
 class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
-    """Never send plain-HTTP LAN traffic through an environment HTTP proxy."""
+    """Never send plain-HTTP loopback traffic through an environment HTTP proxy."""
 
     def __init__(self):
         proxies = {
@@ -232,7 +252,7 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _PrivateHTTPHandler, _NoRedirects
+    _HttpsOnlyProxyHandler, _LoopbackHTTPHandler, _VerifiedHTTPSHandler, _NoRedirects
 )
 
 
@@ -240,7 +260,7 @@ def _validate_url(which, url):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise EndpointRefused(
-            "public_url must be https" if which == "public" else _HTTP_PRIVATE_MSG
+            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
         )
     if which == "public" and parts.scheme != "https":
         raise EndpointRefused("public_url must be https")
@@ -249,8 +269,8 @@ def _validate_url(which, url):
             ip = ipaddress.ip_address(parts.hostname.split("%", 1)[0])
         except ValueError:
             ip = None
-        if ip is not None and not _is_private_ip(ip):
-            raise EndpointRefused(_HTTP_PRIVATE_MSG)
+        if ip is not None and not _is_loopback_ip(ip):
+            raise EndpointRefused(_HTTP_LOOPBACK_MSG)
 
 
 def _read_bounded(resp, timeout):
@@ -290,9 +310,10 @@ def _read_bounded(resp, timeout):
 
 def _call(which, base, path, method, timeout):
     url = base + path
-    # `public_url` must always be HTTPS. Plain HTTP is allowed only for `url`
-    # when the actual connected address is private or loopback, enforced here
-    # for literal IPs and on the socket in _PrivateHTTPConnection for hostnames.
+    # All unattended non-loopback requests require verified HTTPS. Plain HTTP is
+    # allowed only for `url` when the actual connected address is loopback
+    # (127.0.0.0/8 or ::1), enforced here for literal IPs and on the socket in
+    # _LoopbackHTTPConnection for hostnames before X-Api-Key is sent.
     _validate_url(which, url)
     eff = _effective_timeout(timeout)
     req = urllib.request.Request(
@@ -357,8 +378,8 @@ def api(path, method="GET"):
             if which != state.get("which") or which == "public":
                 save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
             return result
-        except (AuthError, PollTimeout):
-            raise      # not an endpoint problem; do not hammer the public edge with it
+        except (AuthError, PollTimeout, EndpointRefused):
+            raise      # policy, auth, or deadline failure; do not fail over
         except Exception as e:
             last = e
 
@@ -389,6 +410,12 @@ def api_or_die(path):
         die(str(e))
     except urllib.error.HTTPError as e:
         die("http %d" % e.code)
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, ssl.SSLError):
+            die("tls verify failed")
+        die("unreachable")
+    except ssl.SSLError:
+        die("tls verify failed")
     except Exception:
         die("unreachable")
 
@@ -639,6 +666,12 @@ def act(verb, req_id):
         if e.code == 404:
             out({"ok": False, "error": "request %s is gone" % req_id}, 1)
         out({"ok": False, "error": "http %d" % e.code}, 1)
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, ssl.SSLError):
+            out({"ok": False, "error": "tls verify failed"}, 1)
+        out({"ok": False, "error": "unreachable"}, 1)
+    except ssl.SSLError:
+        out({"ok": False, "error": "tls verify failed"}, 1)
     except Exception:
         out({"ok": False, "error": "unreachable"}, 1)
     out({"ok": True, "id": int(req_id), "action": verb}, 0)
