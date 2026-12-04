@@ -230,6 +230,15 @@ if [ ! -e "$WORK/seen-key.txt" ]; then
 else
   fail=$((fail + 1)); echo "  FAIL  decline sent a request to the server"
 fi
+run "malformed cancel-notify arg count is refused pre-network" '"error":"unknown command"' "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\"}" cancel-notify onlyone
+run "malformed cancel-notify session is refused pre-network" '"error": "invalid notify cancel"' "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\"}" cancel-notify bad!sess 1
+run "malformed dispatch-notify token is refused pre-network" '"error": "invalid notify dispatch"' "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\"}" dispatch-notify shorttok 0123456789abcdef0123456789abcdef 0
+run "malformed dispatch-notify epoch is refused pre-network" '"error": "invalid notify dispatch"' "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\"}" dispatch-notify 0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef nope
+if [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    malformed notification subcommands never touched the network"
+else
+  fail=$((fail + 1)); echo "  FAIL  malformed notification subcommands sent a request to the server"
+fi
 
 echo "endpoint fallback:"
 rm -f "$ENDPOINT"

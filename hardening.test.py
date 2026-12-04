@@ -124,24 +124,35 @@ class HardeningTests(unittest.TestCase):
             "SEEN_FILE": poll.SEEN_FILE,
             "TITLES_FILE": poll.TITLES_FILE,
             "ENDPOINT_FILE": poll.ENDPOINT_FILE,
+            "PENDING_NOTIFY_FILE": poll.PENDING_NOTIFY_FILE,
+            "NOTIFY_CANCEL_FILE": poll.NOTIFY_CANCEL_FILE,
             "URL": poll.URL,
             "PUBLIC_URL": poll.PUBLIC_URL,
             "API_KEY": poll.API_KEY,
             "WEB_BASE": poll.WEB_BASE,
             "NOTIFY": poll.NOTIFY,
+            "STAGE_NOTIFY": poll.STAGE_NOTIFY,
+            "NOTIFY_SESSION": poll.NOTIFY_SESSION,
+            "NOTIFY_EPOCH_RAW": poll.NOTIFY_EPOCH_RAW,
             "POLL_DEADLINE_SEC": poll.POLL_DEADLINE_SEC,
+            "NOTIFY_DEADLINE_SEC": poll.NOTIFY_DEADLINE_SEC,
             "LAN_TIMEOUT": poll.LAN_TIMEOUT,
             "PUBLIC_TIMEOUT": poll.PUBLIC_TIMEOUT,
             "_chosen": poll._chosen,
             "_LAST_ENDPOINT": poll._LAST_ENDPOINT,
+            "_notify_aborted": poll._notify_aborted,
             "argv": list(sys.argv),
         }
         self._set_state_dir(os.path.join(self.state_home, "omarchy-seerr"))
         poll.PUBLIC_URL = ""
         poll.API_KEY = "test-api-key"
         poll.NOTIFY = False
+        poll.STAGE_NOTIFY = False
+        poll.NOTIFY_SESSION = ""
+        poll.NOTIFY_EPOCH_RAW = ""
         poll._chosen = None
         poll._LAST_ENDPOINT = None
+        poll._notify_aborted = False
         poll._start_deadline(None)
 
     def tearDown(self):
@@ -163,6 +174,8 @@ class HardeningTests(unittest.TestCase):
         poll.SEEN_FILE = os.path.join(state_dir, "seen.json")
         poll.TITLES_FILE = os.path.join(state_dir, "titles.json")
         poll.ENDPOINT_FILE = os.path.join(state_dir, "endpoint.json")
+        poll.PENDING_NOTIFY_FILE = os.path.join(state_dir, "pending_notify.json")
+        poll.NOTIFY_CANCEL_FILE = os.path.join(state_dir, "notify_cancel.json")
 
     def _mkdir700(self, *parts):
         cur = self.tmp.name
@@ -1113,7 +1126,7 @@ class HardeningTests(unittest.TestCase):
         hdr.extend(body)
         return bytes(hdr)
 
-    def _start_fake_dbus(self, sock_path, mode="ok"):
+    def _start_fake_dbus(self, sock_path, mode="ok", on_notify=None, stall_event=None):
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(sock_path)
         srv.listen(5)
@@ -1146,7 +1159,7 @@ class HardeningTests(unittest.TestCase):
                 conn, _ = srv.accept()
             except OSError:
                 return
-            conn.settimeout(3.0)
+            conn.settimeout(5.0)
             with conn:
                 if mode == "capture_raw":
                     try:
@@ -1191,7 +1204,13 @@ class HardeningTests(unittest.TestCase):
                             )
                             reply_seq += 1
                         elif b"Notify\x00" in fields:
-                            received.append(self._decode_notify_body(body))
+                            msg = self._decode_notify_body(body)
+                            received.append(msg)
+                            if on_notify is not None:
+                                on_notify(len(received), msg)
+                            if stall_event is not None:
+                                stall_event.wait(timeout=10.0)
+                                return
                             if mode == "error":
                                 err_body = bytearray()
                                 poll._dbus_pack_string(err_body, "no daemon")
@@ -1346,6 +1365,274 @@ class HardeningTests(unittest.TestCase):
             else:
                 os.environ["XDG_RUNTIME_DIR"] = old_xdg
 
+    def test_notify_opt_out_invalidates_pending_and_inflight_delivery(self):
+        queue_ids = {"ids": [1]}
+
+        class StageHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v1/request/count":
+                    _send_json(self, 200, {"pending": len(queue_ids["ids"])})
+                elif self.path.startswith("/api/v1/request?"):
+                    results = [
+                        {
+                            "id": i,
+                            "type": "movie",
+                            "createdAt": "2026-08-09T13:38:48.000Z",
+                            "media": {"tmdbId": 700 + i, "mediaType": "movie"},
+                            "requestedBy": {"displayName": "requester-%d" % i},
+                        }
+                        for i in queue_ids["ids"]
+                    ]
+                    _send_json(self, 200, {"results": results})
+                elif self.path.startswith("/api/v1/movie/"):
+                    tid = self.path.rsplit("/", 1)[-1]
+                    _send_json(self, 200, {"title": "Film %s" % tid, "releaseDate": "2026-01-01"})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv, port = _start_tls_http_server(StageHandler, self._cert, self._key)
+        sess = "0123456789abcdef0123456789abcdef"
+        cfg = os.path.join(self.tmp.name, "stage_cfg.json")
+        with open(cfg, "w") as f:
+            json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "secret-key", "public_url": ""}, f)
+
+        base_env = os.environ.copy()
+        base_env["OMARCHY_SEERR_CONFIG"] = cfg
+        base_env["XDG_STATE_HOME"] = self.state_home
+        state_dir = os.path.join(self.state_home, "omarchy-seerr")
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        seen_file = os.path.join(state_dir, "seen.json")
+        pending_file = os.path.join(state_dir, "pending_notify.json")
+        cancel_file = os.path.join(state_dir, "notify_cancel.json")
+
+        def run_sh(args, extra_env=None):
+            e = dict(base_env)
+            if extra_env:
+                e.update(extra_env)
+            p = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), *args],
+                env=e,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            return p.returncode, json.loads(p.stdout)
+
+        try:
+            # Seed seen.json so subsequent new IDs trigger staging.
+            with open(seen_file, "w") as f:
+                json.dump([], f)
+
+            # 1. --stage-notify stages 0600 pending_notify.json with token & sends 0 D-Bus toasts.
+            s1 = os.path.join(self.tmp.name, "dbus_stage.sock")
+            ds1, dt1, rec1, _ = self._start_fake_dbus(s1)
+            dbus_env1 = {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + s1}
+            rc, staged = run_sh(["--stage-notify", sess, "0"], dbus_env1)
+            self.assertEqual(rc, 0)
+            self.assertRegex(staged.get("notify_token", ""), r"^[0-9a-f]{32}$")
+            self.assertTrue(os.path.exists(pending_file))
+            self.assertEqual(os.stat(pending_file).st_mode & 0o777, 0o600)
+            ds1.close()
+            dt1.join(timeout=2)
+            self.assertEqual(rec1, [], "--stage-notify must not dispatch D-Bus notifications")
+
+            # 2. cancel-notify unlinks pending_notify.json and blocks dispatch for that epoch.
+            rc, cancelled = run_sh(["cancel-notify", sess, "1"], {"OMARCHY_SEERR_CONFIG": "/no/such/cfg.json"})
+            self.assertEqual(rc, 0)
+            self.assertTrue(cancelled["ok"])
+            self.assertFalse(os.path.exists(pending_file))
+            self.assertTrue(os.path.exists(cancel_file))
+
+            s2 = os.path.join(self.tmp.name, "dbus_cancel.sock")
+            ds2, dt2, rec2, _ = self._start_fake_dbus(s2)
+            rc, disp = run_sh(
+                ["dispatch-notify", staged["notify_token"], sess, "0"],
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + s2, "OMARCHY_SEERR_CONFIG": "/no/such/cfg.json"},
+            )
+            ds2.close()
+            dt2.join(timeout=2)
+            self.assertEqual(rc, 0)
+            self.assertEqual(disp["sent"], 0)
+            self.assertTrue(disp.get("cancelled"))
+            self.assertEqual(rec2, [])
+
+            # 3. Race: notify_cancel.json exists at epoch 1 while pending_notify.json still exists
+            #    (simulating opt-out right before dispatch-notify starts) -> 0 sent & file unlinked.
+            with open(pending_file, "w") as f:
+                json.dump(
+                    {
+                        "token": staged["notify_token"],
+                        "expires_at": time.time() + 20,
+                        "bodies": ["requester-1 requested Film 701 (2026)"],
+                    },
+                    f,
+                )
+            s3 = os.path.join(self.tmp.name, "dbus_race.sock")
+            ds3, dt3, rec3, _ = self._start_fake_dbus(s3)
+            rc, disp_race = run_sh(
+                ["dispatch-notify", staged["notify_token"], sess, "0"],
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + s3},
+            )
+            ds3.close()
+            dt3.join(timeout=2)
+            self.assertEqual(rc, 0)
+            self.assertEqual(disp_race["sent"], 0)
+            self.assertTrue(disp_race.get("cancelled"))
+            self.assertFalse(os.path.exists(pending_file))
+            self.assertEqual(rec3, [])
+
+            # 4. Pre-staging opt-out: cancel_epoch=1 already recorded -> --stage-notify at epoch=0
+            #    must not stage pending_notify.json or emit notify_token.
+            with open(seen_file, "w") as f:
+                json.dump([], f)
+            queue_ids["ids"] = [2]
+            rc, blocked_stage = run_sh(["--stage-notify", sess, "0"], dbus_env1)
+            self.assertEqual(rc, 0)
+            self.assertNotIn("notify_token", blocked_stage)
+            self.assertFalse(os.path.exists(pending_file))
+
+            # 5. Mid-burst opt-out: opt back in at epoch 2, stage 4 items; when stub receives
+            #    toast #1, simulate toggling notifyOnNew off (writing epoch 3 cancel) -> toasts
+            #    #2..#4 abort immediately (only 1 toast delivered).
+            with open(seen_file, "w") as f:
+                json.dump([], f)
+            queue_ids["ids"] = [11, 12, 13, 14]
+            rc, staged_burst = run_sh(["--stage-notify", sess, "2"], dbus_env1)
+            self.assertEqual(rc, 0)
+            tok_burst = staged_burst["notify_token"]
+            self.assertRegex(tok_burst, r"^[0-9a-f]{32}$")
+
+            def cancel_after_first(idx, _msg):
+                if idx == 1:
+                    tmp_c = cancel_file + ".testtmp"
+                    with open(tmp_c, "w") as cf:
+                        json.dump({"session": sess, "epoch": 3}, cf)
+                    os.replace(tmp_c, cancel_file)
+
+            s4 = os.path.join(self.tmp.name, "dbus_burst.sock")
+            ds4, dt4, rec4, _ = self._start_fake_dbus(s4, on_notify=cancel_after_first)
+            rc, burst_res = run_sh(
+                ["dispatch-notify", tok_burst, sess, "2"],
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + s4, "OMARCHY_SEERR_CONFIG": "/no/such/cfg.json"},
+            )
+            dt4.join(timeout=2)
+            ds4.close()
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(rec4), 1, "remaining burst toasts must abort on opt-out")
+            self.assertEqual(burst_res["sent"], 1)
+            self.assertTrue(burst_res.get("cancelled"))
+            self.assertFalse(os.path.exists(pending_file))
+
+            # 6. Normal opt-in delivery at epoch 4 + single-use token replay rejection.
+            with open(seen_file, "w") as f:
+                json.dump([], f)
+            queue_ids["ids"] = [21]
+            rc, staged_ok = run_sh(["--stage-notify", sess, "4"], dbus_env1)
+            tok_ok = staged_ok["notify_token"]
+            s5 = os.path.join(self.tmp.name, "dbus_ok.sock")
+            ds5, dt5, rec5, _ = self._start_fake_dbus(s5)
+            rc, ok_disp = run_sh(
+                ["dispatch-notify", tok_ok, sess, "4"],
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + s5, "OMARCHY_SEERR_CONFIG": "/no/such/cfg.json"},
+            )
+            dt5.join(timeout=2)
+            ds5.close()
+            self.assertEqual(rc, 0)
+            self.assertEqual(ok_disp["sent"], 1)
+            self.assertEqual(len(rec5), 1)
+            self.assertEqual(rec5[0]["body"], "requester-21 requested Film 721 (2026)")
+            self.assertFalse(os.path.exists(pending_file))
+
+            # Replay with same token sends 0 notifications.
+            s6 = os.path.join(self.tmp.name, "dbus_replay.sock")
+            ds6, dt6, rec6, _ = self._start_fake_dbus(s6)
+            rc, rep_disp = run_sh(
+                ["dispatch-notify", tok_ok, sess, "4"],
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + s6},
+            )
+            ds6.close()
+            dt6.join(timeout=2)
+            self.assertEqual(rc, 0)
+            self.assertEqual(rep_disp["sent"], 0)
+            self.assertEqual(rec6, [])
+
+            # 7. Expired staged notification is unlinked and delivers 0 toasts.
+            with open(pending_file, "w") as f:
+                json.dump(
+                    {
+                        "token": tok_ok,
+                        "expires_at": time.time() - 5,
+                        "bodies": ["expired item"],
+                    },
+                    f,
+                )
+            rc, exp_disp = run_sh(
+                ["dispatch-notify", tok_ok, sess, "4"],
+                {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + s6},
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(exp_disp["sent"], 0)
+            self.assertFalse(os.path.exists(pending_file))
+
+            # 8. Invalid cancel/dispatch args fail pre-IPC.
+            for bad_args, want_err in (
+                (["cancel-notify", "bad-sess", "1"], "invalid notify cancel"),
+                (["cancel-notify", sess, "-1"], "invalid notify cancel"),
+                (["dispatch-notify", "bad-tok", sess, "1"], "invalid notify dispatch"),
+                (["dispatch-notify", tok_ok, "bad-sess", "1"], "invalid notify dispatch"),
+                (["dispatch-notify", tok_ok, sess, "nope"], "invalid notify dispatch"),
+                (["cancel-notify", sess], "unknown command"),
+                (["dispatch-notify", tok_ok, sess], "unknown command"),
+            ):
+                rc_b, res_b = run_sh(bad_args, {"OMARCHY_SEERR_CONFIG": "/no/such/cfg.json"})
+                self.assertEqual(rc_b, 1, bad_args)
+                self.assertEqual(res_b["error"], want_err, (bad_args, res_b))
+
+            # 9. SIGTERM to backend.sh dispatch-notify while D-Bus is stalled aborts cleanly.
+            with open(pending_file, "w") as f:
+                json.dump(
+                    {
+                        "token": tok_ok,
+                        "expires_at": time.time() + 20,
+                        "bodies": ["requester requested Stalled Film (2026)"],
+                    },
+                    f,
+                )
+            stall_ev = threading.Event()
+            s7 = os.path.join(self.tmp.name, "dbus_stall.sock")
+            ds7, dt7, rec7, _ = self._start_fake_dbus(s7, stall_event=stall_ev)
+            e_stall = dict(
+                base_env,
+                DBUS_SESSION_BUS_ADDRESS="unix:path=" + s7,
+                OMARCHY_SEERR_CONFIG="/no/such/cfg.json",
+            )
+            proc = subprocess.Popen(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "dispatch-notify", tok_ok, sess, "4"],
+                env=e_stall,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + 3.0
+            while not rec7 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(rec7), 1)
+            proc.send_signal(signal.SIGTERM)
+            out_s, _ = proc.communicate(timeout=5)
+            stall_ev.set()
+            dt7.join(timeout=2)
+            ds7.close()
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(json.loads(out_s.strip())["ok"])
+            self.assertFalse(os.path.exists(pending_file))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_web_base_poster_fields_titles_cap_and_seen_hardening(self):
         # _validate_web_base unit checks (https:// only; plain HTTP rejected even on loopback)
         self.assertEqual(poll._validate_web_base("https://seerr.example.com/"), "https://seerr.example.com")
@@ -1491,7 +1778,7 @@ class HardeningTests(unittest.TestCase):
     # ---- 5. QML sanitization & Readiness/watchdog timing parity --------------
 
     def test_qml_sanitization_and_watchdog_contract(self):
-        # Verify Readiness.js MAX_POLL_OVERRUN_MS > SeerrService.qml pollTimeoutMs
+        # Verify Readiness.js MAX_POLL_OVERRUN_MS > SeerrService.qml pollTimeoutMs & notifyTimeoutMs
         with open(os.path.join(PLUGIN_DIR, "Readiness.js")) as f:
             readiness_src = f.read()
         with open(os.path.join(PLUGIN_DIR, "SeerrService.qml")) as f:
@@ -1499,13 +1786,30 @@ class HardeningTests(unittest.TestCase):
 
         m_overrun = re.search(r"MAX_POLL_OVERRUN_MS\s*=\s*(\d+)", readiness_src)
         m_poll_tmo = re.search(r"readonly property int pollTimeoutMs:\s*(\d+)", svc_src)
+        m_notify_tmo = re.search(r"readonly property int notifyTimeoutMs:\s*(\d+)", svc_src)
         self.assertIsNotNone(m_overrun)
         self.assertIsNotNone(m_poll_tmo)
+        self.assertIsNotNone(m_notify_tmo)
         overrun = int(m_overrun.group(1))
         poll_tmo = int(m_poll_tmo.group(1))
+        notify_tmo = int(m_notify_tmo.group(1))
         self.assertGreaterEqual(overrun, 25000)
         self.assertGreater(overrun, poll_tmo)
+        self.assertGreater(overrun, notify_tmo)
         self.assertGreater(poll_tmo, 18000)
+        self.assertGreater(notify_tmo, 18000)
+
+        self.assertNotIn('"--notify"', svc_src)
+        for present_svc in (
+            '"--stage-notify"',
+            '"dispatch-notify"',
+            '"cancel-notify"',
+            "onNotifyOnNewChanged",
+            "svc.notifyOnNew && svc.pollNotifyEpoch === svc.notifyEpoch",
+            "notifyProc.running = false",
+            "notifyWatchdog",
+        ):
+            self.assertIn(present_svc, svc_src)
 
         for absent_svc in (
             "actionWatchdog",
@@ -1523,6 +1827,7 @@ class HardeningTests(unittest.TestCase):
 
         with open(os.path.join(PLUGIN_DIR, "Panel.qml")) as f:
             panel_src = f.read()
+        self.assertIn("!!root.settings.notifyOnNew", panel_src)
         for absent_panel in ("seerr.approve", "seerr.decline", "canApprove", "actionError", "busyId", "failedId"):
             self.assertNotIn(absent_panel, panel_src)
         self.assertIn('tooltipText: "Review in Seerr"', panel_src)
@@ -1551,6 +1856,8 @@ class HardeningTests(unittest.TestCase):
             readme = f.read()
         self.assertIn("image.tmdb.org", readme)
         self.assertIn("showPosters", readme)
+        self.assertIn("pending_notify.json", readme)
+        self.assertIn("notify_cancel.json", readme)
         self.assertNotIn("./backend.sh approve", readme)
         self.assertNotIn("./backend.sh decline", readme)
 
@@ -1574,6 +1881,10 @@ assert.equal(cleanWebUrl("file:///etc/passwd"), "");
 assert.equal(cleanEndpoint("lan"), "lan");
 assert.equal(cleanEndpoint("public"), "public");
 assert.equal(cleanEndpoint("other"), "");
+assert.equal(cleanNotifyToken("0123456789abcdef0123456789abcdef"), "0123456789abcdef0123456789abcdef");
+assert.equal(cleanNotifyToken("bad-token"), "");
+assert.equal(cleanNotifyToken("0123456789ABCDEF0123456789ABCDEF"), "");
+assert.match(makeSessionId(), /^[0-9a-f]{32}$/);
 const items = sanitizeItems([
   { id: 0, title: "zero" },
   { id: -1, title: "neg" },

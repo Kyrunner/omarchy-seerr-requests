@@ -5,8 +5,11 @@
 # so it can be run and diffed over SSH — the widget itself can only be checked by
 # eye on the owner's screen.
 #
-#   backend.sh                    poll; print state, update seen-set, no toasts
-#   backend.sh --notify           same, and notify via session D-Bus for newly pending items
+#   backend.sh                              poll; print state, update seen-set, no toasts
+#   backend.sh --stage-notify <sess> <ep>   poll and stage newly pending notifications if opted in
+#   backend.sh dispatch-notify <tok> <sess> <ep>  deliver staged notifications over session D-Bus if still opted in
+#   backend.sh cancel-notify <sess> <ep>    invalidate any staged notification delivery for opt-out
+#   backend.sh --notify                     one-shot CLI poll + immediate session D-Bus notification
 #
 #   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan"}
 #   {"ok":false,"error":"not configured","pending":0,"requests":[]}   and a non-zero exit
@@ -20,6 +23,40 @@ CFG="${OMARCHY_SEERR_CONFIG:-$HOME/.config/omarchy-seerr/config.json}"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 fail() { printf '{"ok":false,"error":"%s","pending":0,"requests":[]}\n' "$1"; exit 1; }
+
+# Wrapped in GNU `timeout` (18s, kill after 2s) as an outer process backstop
+# above poll.py's 14s poll / 10s notify deadlines and below QML's 20s watchdogs.
+_exec_py() {
+  if command -v timeout >/dev/null 2>&1; then
+    local child_pid="" rc=0
+    trap 'if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi; printf "{\"ok\":false,\"error\":\"timed out\",\"pending\":0,\"requests\":[]}\n"; exit 143' TERM
+    SEERR_MANAGED_TIMEOUT=1 timeout --foreground -k 2 18 python3 "$DIR/poll.py" "$@" &
+    child_pid=$!
+    wait "$child_pid" || rc=$?
+    trap - TERM
+    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+      printf '{"ok":false,"error":"timed out","pending":0,"requests":[]}\n'
+    fi
+    exit "$rc"
+  else
+    exec python3 "$DIR/poll.py" "$@"
+  fi
+}
+
+# Handle local notification lifecycle subcommands BEFORE reading config.json so
+# dispatch-notify / cancel-notify never access SEERR_API_KEY or network config.
+case "${1:-poll}" in
+  cancel-notify)
+    [ "$#" -eq 3 ] || fail "unknown command"
+    unset SEERR_API_KEY SEERR_URL SEERR_PUBLIC_URL SEERR_WEB_BASE SEERR_NOTIFY SEERR_STAGE_NOTIFY SEERR_NOTIFY_SESSION SEERR_NOTIFY_EPOCH
+    _exec_py cancel-notify "$2" "$3"
+    ;;
+  dispatch-notify)
+    [ "$#" -eq 4 ] || fail "unknown command"
+    unset SEERR_API_KEY SEERR_URL SEERR_PUBLIC_URL SEERR_WEB_BASE SEERR_NOTIFY SEERR_STAGE_NOTIFY SEERR_NOTIFY_SESSION SEERR_NOTIFY_EPOCH
+    _exec_py dispatch-notify "$2" "$3" "$4"
+    ;;
+esac
 
 [ -e "$CFG" ] || fail "not configured"
 [ -f "$CFG" ] && [ -r "$CFG" ] || fail "bad config"
@@ -123,34 +160,26 @@ PY
 # Polling goes strictly read-only (GET-only) through poll.py; approving and
 # declining requests happens in Seerr's web UI. Any write or unknown command
 # is refused pre-network. Credentials travel in the environment, never in argv.
-# Wrapped in GNU `timeout` (18s, kill after 2s) as an outer process backstop
-# above poll.py's 14s poll deadline and below QML's 20s poll watchdog.
 run_py() {
-  if command -v timeout >/dev/null 2>&1; then
-    local child_pid="" rc=0
-    trap 'if [ -n "$child_pid" ]; then kill -TERM "$child_pid" 2>/dev/null || true; fi; printf "{\"ok\":false,\"error\":\"timed out\",\"pending\":0,\"requests\":[]}\n"; exit 143' TERM
-    SEERR_URL="$URL" SEERR_PUBLIC_URL="$PUBLIC_URL" SEERR_API_KEY="$API_KEY" \
-      SEERR_WEB_BASE="$WEB_BASE" SEERR_NOTIFY="${NOTIFY:-0}" \
-      SEERR_MANAGED_TIMEOUT=1 \
-      timeout --foreground -k 2 18 python3 "$DIR/poll.py" "$@" &
-    child_pid=$!
-    wait "$child_pid" || rc=$?
-    trap - TERM
-    if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-      printf '{"ok":false,"error":"timed out","pending":0,"requests":[]}\n'
-    fi
-    exit "$rc"
-  else
-    SEERR_URL="$URL" SEERR_PUBLIC_URL="$PUBLIC_URL" SEERR_API_KEY="$API_KEY" \
-      SEERR_WEB_BASE="$WEB_BASE" SEERR_NOTIFY="${NOTIFY:-0}" \
-      exec python3 "$DIR/poll.py" "$@"
-  fi
+  export SEERR_URL="$URL"
+  export SEERR_PUBLIC_URL="$PUBLIC_URL"
+  export SEERR_API_KEY="$API_KEY"
+  export SEERR_WEB_BASE="$WEB_BASE"
+  export SEERR_NOTIFY="${NOTIFY:-0}"
+  export SEERR_STAGE_NOTIFY="${STAGE_NOTIFY:-0}"
+  export SEERR_NOTIFY_SESSION="${NOTIFY_SESSION:-}"
+  export SEERR_NOTIFY_EPOCH="${NOTIFY_EPOCH:-}"
+  _exec_py "$@"
 }
 
 case "${1:-poll}" in
   poll)
     [ "$#" -le 1 ] || fail "unknown command"
     run_py
+    ;;
+  --stage-notify)
+    [ "$#" -eq 3 ] || fail "unknown command"
+    STAGE_NOTIFY=1 NOTIFY_SESSION="$2" NOTIFY_EPOCH="$3" run_py
     ;;
   --notify)
     [ "$#" -eq 1 ] || fail "unknown command"

@@ -85,7 +85,7 @@ In the bar widget's settings (or `bar.layout` in `shell.json`):
 | Key | Default | |
 |-----|---------|---|
 | `refreshIntervalSec` | 60 | 15–600 |
-| `notifyOnNew` | true | Desktop notification when a new request appears |
+| `notifyOnNew` | true | Desktop notification when a new request appears (toggling off immediately cancels pending or in-flight notifications and re-checks live opt-out state before every D-Bus `Notify`) |
 | `hideWhenEmpty` | true | Off keeps a dim widget in the bar at zero pending |
 | `showPosters` | false | Opt-in: fetch poster thumbnails from TMDB (`https://image.tmdb.org`) while the popup is open |
 
@@ -105,7 +105,7 @@ Everything here is already present on a stock Omarchy install:
 | Seerr | The server this talks to. Developed against **3.4.1**. Seerr is the merged successor to Overseerr and Jellyseerr; older Jellyseerr installs should migrate first. |
 | `bash`, `timeout` | Config wrapper and outer 18s worker deadline (`timeout` from GNU coreutils; falls back to direct `exec` if absent) |
 | `python3` | All read-only verified-HTTPS `GET` calls, JSON parsing, state caching, and direct session D-Bus notification dispatch. Standard library only — nothing to `pip install`. |
-| Desktop notifications | Any Freedesktop `org.freedesktop.Notifications` daemon on the user's session D-Bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`). `poll.py` speaks directly to the session D-Bus Unix socket (never spawning `notify-send`, so requester and media details never appear in process arguments). Missing a daemon degrades cleanly to no toasts rather than breaking the poll. |
+| `Desktop notifications` | Any Freedesktop `org.freedesktop.Notifications` daemon on the user's session D-Bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`). `poll.py` speaks directly to the session D-Bus Unix socket (never spawning `notify-send`, so requester and media details never appear in process arguments). The widget decouples polling from notification dispatch (`--stage-notify` → post-poll live preference check → `dispatch-notify` / `cancel-notify`), so turning `notifyOnNew` off immediately invalidates in-flight polls and checks opt-out state before each `Notify`. Missing a daemon degrades cleanly to no toasts rather than breaking the poll. |
 
 The bar icon is an SVG, which needs `qt6-svg` — already a hard dependency of
 `quickshell`, so if the Omarchy shell runs at all, this renders.
@@ -127,16 +127,18 @@ directly over SSH:
 
 ```bash
 ./backend.sh                                              # poll; prints the state as JSON (includes endpoint)
-./backend.sh --notify                                     # poll, and toast anything newly pending
+./backend.sh --notify                                     # one-shot CLI poll and immediate D-Bus notification
 ```
 
 Write commands (such as `approve` or `decline`) and unrecognized arguments are
 refused pre-network with `unknown command` — all request approvals and declines
-go through Seerr's web UI. Failures are distinct on purpose — `not configured`,
-`bad config`, `url must be https`, `public_url must be https`, `unreachable`,
-`auth failed`, `tls verify failed`, `invalid response`, `poll timed out`,
-`timed out`, `unknown command`, `http 500` — because a dead API key or broken
-server must never render as an empty queue.
+go through Seerr's web UI. Internally the widget uses `--stage-notify`,
+`dispatch-notify`, and `cancel-notify` (`dispatch-notify` and `cancel-notify`
+never read `config.json` or receive `api_key`). Failures are distinct on purpose
+— `not configured`, `bad config`, `url must be https`, `public_url must be
+https`, `unreachable`, `auth failed`, `tls verify failed`, `invalid response`,
+`poll timed out`, `timed out`, `unknown command`, `http 500` — because a dead
+API key or broken server must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 
@@ -146,6 +148,11 @@ State lives in `~/.local/state/omarchy-seerr/`:
   to delete; it refills.
 - `endpoint.json` — remembers the LAN vs `public_url` choice for 10 minutes. Safe
   to delete; the next poll re-probes `url` first.
+- `pending_notify.json` — transient staged notification queue with a random
+  32-hex single-use token (30s TTL); unlinked immediately when consumed by
+  `dispatch-notify` or invalidated by `cancel-notify`.
+- `notify_cancel.json` — widget session + monotonic opt-out epoch checked before
+  staging and before each D-Bus `Notify`.
 
 ## Design
 

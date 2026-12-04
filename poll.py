@@ -50,6 +50,9 @@ PUBLIC_URL = os.environ.get("SEERR_PUBLIC_URL", "").rstrip("/")
 API_KEY = os.environ.get("SEERR_API_KEY", "")
 WEB_BASE = os.environ.get("SEERR_WEB_BASE", URL).rstrip("/")
 NOTIFY = os.environ.get("SEERR_NOTIFY") == "1"
+STAGE_NOTIFY = os.environ.get("SEERR_STAGE_NOTIFY") == "1"
+NOTIFY_SESSION = os.environ.get("SEERR_NOTIFY_SESSION", "")
+NOTIFY_EPOCH_RAW = os.environ.get("SEERR_NOTIFY_EPOCH", "")
 
 STATE_DIR = os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
@@ -58,6 +61,8 @@ STATE_DIR = os.path.join(
 SEEN_FILE = os.path.join(STATE_DIR, "seen.json")
 TITLES_FILE = os.path.join(STATE_DIR, "titles.json")
 ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
+PENDING_NOTIFY_FILE = os.path.join(STATE_DIR, "pending_notify.json")
+NOTIFY_CANCEL_FILE = os.path.join(STATE_DIR, "notify_cancel.json")
 
 # Long enough that moving around the house does not thrash the choice, short
 # enough that coming home restores the LAN path without intervention.
@@ -74,7 +79,9 @@ POSTER_BASE = "https://image.tmdb.org/t/p/w185"
 # Keeps a slow, stalled, or hostile server (or a wedged notification daemon)
 # from occupying the poll worker across refresh intervals.
 POLL_DEADLINE_SEC = 14.0
+NOTIFY_DEADLINE_SEC = 10.0
 NOTIFY_TIMEOUT = 5.0
+PENDING_NOTIFY_TTL_SEC = 30.0
 MAX_NOTIFICATIONS = 5
 
 # A reply is read up to this many bytes and no further. The largest real one is a
@@ -98,6 +105,10 @@ MAX_DBUS_SKIP_MSGS = 64
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
 _POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{1,128}$")
+_NOTIFY_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
+_NOTIFY_SESSION_RE = re.compile(r"^[0-9a-f]{16,32}$")
+
+_notify_aborted = False
 
 
 def die(msg):
@@ -926,6 +937,22 @@ def save_json(path, data):
             os.close(dfd)
 
 
+def _unlink_state_file(path):
+    """Symlink-safe unlink inside STATE_DIR without creating missing directories."""
+    dfd = None
+    try:
+        dfd = _state_dir_fd(create=False)
+        os.unlink(os.path.basename(path), dir_fd=dfd)
+    except OSError:
+        pass
+    finally:
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
 def _load_titles_cache():
     raw = load_json(TITLES_FILE, {})
     if not isinstance(raw, dict):
@@ -1062,6 +1089,61 @@ def format_season_label(seasons):
 def season_label(seasons):
     """[{seasonNumber:2},{seasonNumber:3}] -> 'S2, S3'; runs >=3 collapse to S1-S3."""
     return format_season_label(seasons)[0]
+
+
+def _parse_notify_session(val):
+    if isinstance(val, str) and _NOTIFY_SESSION_RE.fullmatch(val):
+        return val
+    return None
+
+
+def _parse_notify_epoch(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str) and val and val.isascii() and val.isdigit():
+        n = int(val)
+    else:
+        return None
+    return n if 0 <= n <= (1 << 53) else None
+
+
+def _is_notify_cancelled(session, epoch):
+    """True when the widget recorded an opt-out at or past (session, epoch)."""
+    if session is None or epoch is None:
+        return False
+    data = load_json(NOTIFY_CANCEL_FILE, {})
+    if not isinstance(data, dict) or data.get("session") != session:
+        return False
+    saved_epoch = _parse_notify_epoch(data.get("epoch"))
+    return saved_epoch is not None and saved_epoch >= epoch
+
+
+def _build_notify_bodies(items):
+    """Format up to MAX_NOTIFICATIONS sanitized plain notification body lines."""
+    if not items:
+        return []
+    if len(items) > MAX_NOTIFICATIONS:
+        shown = items[: MAX_NOTIFICATIONS - 1]
+        extra = len(items) - len(shown)
+    else:
+        shown = items
+        extra = 0
+
+    bodies = []
+    for it in shown:
+        body = "%s requested %s" % (it["requested_by"], it["title"])
+        if it["year"]:
+            body += " (%s)" % it["year"]
+        if it["seasons"]:
+            body += " — %s" % it["seasons"]
+        bodies.append(_sanitize_text(body, MAX_NOTIFY_BODY_LEN))
+
+    if extra:
+        noun = "request" if extra == 1 else "requests"
+        bodies.append(_sanitize_text("%d more %s need approval" % (extra, noun), MAX_NOTIFY_BODY_LEN))
+    return bodies
 
 
 def _format_notify_body(text):
@@ -1408,8 +1490,10 @@ class _DbusNotifier:
                 continue
         return False
 
-    def send(self, body):
+    def send(self, body, should_continue=None):
         if self.sock is None:
+            return False
+        if should_continue is not None and not should_continue():
             return False
         rem = _remaining()
         if rem is not None and rem <= 0:
@@ -1430,6 +1514,8 @@ class _DbusNotifier:
                 "susssasa{sv}i",
                 payload,
             )
+            if should_continue is not None and not should_continue():
+                return False
             self._sendall(msg, call_deadline)
             return self._read_reply(self.serial, call_deadline)
         except (OSError, EOFError, ValueError, PollTimeout):
@@ -1437,52 +1523,156 @@ class _DbusNotifier:
             return False
 
 
-def notify(items):
-    if not items:
-        return
+def notify_bodies(bodies, should_continue=None):
+    """Send preformatted plain notification lines over session D-Bus IPC."""
+    if not bodies:
+        return 0
+    if should_continue is not None and not should_continue():
+        return 0
     rem = _remaining()
     if rem is not None and rem <= 0:
-        return
-    # Cap per-poll notifications so a burst (or a server returning many items)
-    # cannot flood the notification daemon or stall the poll worker.
-    if len(items) > MAX_NOTIFICATIONS:
-        shown = items[:MAX_NOTIFICATIONS - 1]
-        extra = len(items) - len(shown)
-    else:
-        shown = items
-        extra = 0
+        return 0
 
+    sent = 0
     notifier = _DbusNotifier()
     try:
+        if should_continue is not None and not should_continue():
+            return 0
         if not notifier.connect():
-            return
-        for it in shown:
-            body = "%s requested %s" % (it["requested_by"], it["title"])
-            if it["year"]:
-                body += " (%s)" % it["year"]
-            if it["seasons"]:
-                body += " — %s" % it["seasons"]
-            if not notifier.send(body):
-                return
-
-        if extra:
-            noun = "request" if extra == 1 else "requests"
-            notifier.send("%d more %s need approval" % (extra, noun))
+            return 0
+        for body in bodies[:MAX_NOTIFICATIONS]:
+            if not isinstance(body, str) or not body:
+                continue
+            if should_continue is not None and not should_continue():
+                break
+            if not notifier.send(body, should_continue=should_continue):
+                break
+            sent += 1
     except Exception:
         pass  # a missing or broken notification daemon must not break the poll
     finally:
         notifier.close()
+    return sent
+
+
+def notify(items, should_continue=None):
+    return notify_bodies(_build_notify_bodies(items), should_continue=should_continue)
+
+
+def cancel_notify(session_raw, epoch_raw):
+    """Invalidate any staged notification delivery and record opt-out epoch."""
+    session = _parse_notify_session(session_raw)
+    epoch = _parse_notify_epoch(epoch_raw)
+    if session is None or epoch is None:
+        die("invalid notify cancel")
+    _unlink_state_file(PENDING_NOTIFY_FILE)
+    existing = load_json(NOTIFY_CANCEL_FILE, {})
+    if isinstance(existing, dict) and existing.get("session") == session:
+        prev_epoch = _parse_notify_epoch(existing.get("epoch"))
+        if prev_epoch is not None and prev_epoch > epoch:
+            epoch = prev_epoch
+    save_json(NOTIFY_CANCEL_FILE, {"session": session, "epoch": epoch})
+    _disarm_alarm()
+    print(json.dumps({"ok": True}))
+    sys.exit(0)
+
+
+def dispatch_notify(token_raw, session_raw, epoch_raw):
+    """Consume staged notifications once and deliver only if still opted in."""
+    global _notify_aborted
+    _notify_aborted = False
+
+    if not isinstance(token_raw, str) or not _NOTIFY_TOKEN_RE.fullmatch(token_raw):
+        die("invalid notify dispatch")
+    session = _parse_notify_session(session_raw)
+    epoch = _parse_notify_epoch(epoch_raw)
+    if session is None or epoch is None:
+        die("invalid notify dispatch")
+
+    def should_continue():
+        return (not _notify_aborted) and (not _is_notify_cancelled(session, epoch))
+
+    has_sigterm = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if has_sigterm else None
+    if has_sigterm:
+        def _on_cancel_term(_signum, _frame):
+            global _notify_aborted
+            _notify_aborted = True
+            raise PollTimeout("cancelled")
+
+        signal.signal(signal.SIGTERM, _on_cancel_term)
+
+    def finish(sent_count, *, cancelled=False):
+        _disarm_alarm()
+        if _notify_aborted:
+            _unlink_state_file(PENDING_NOTIFY_FILE)
+            if os.environ.get("SEERR_MANAGED_TIMEOUT") == "1":
+                sys.exit(143)
+        print(json.dumps({"ok": True, "sent": sent_count, "cancelled": cancelled}))
+        sys.exit(0)
+
+    _start_deadline(NOTIFY_DEADLINE_SEC)
+    try:
+        if not should_continue():
+            _unlink_state_file(PENDING_NOTIFY_FILE)
+            finish(0, cancelled=True)
+
+        payload = load_json(PENDING_NOTIFY_FILE, None)
+        _unlink_state_file(PENDING_NOTIFY_FILE)
+
+        if not isinstance(payload, dict) or payload.get("token") != token_raw:
+            finish(0)
+
+        exp = payload.get("expires_at")
+        now = time.time()
+        if (
+            isinstance(exp, bool)
+            or not isinstance(exp, (int, float))
+            or not math.isfinite(float(exp))
+            or now > float(exp)
+            or float(exp) > now + PENDING_NOTIFY_TTL_SEC + 5.0
+        ):
+            finish(0)
+
+        raw_bodies = payload.get("bodies")
+        if not isinstance(raw_bodies, list) or len(raw_bodies) > MAX_NOTIFICATIONS:
+            finish(0)
+
+        bodies = [_sanitize_text(b, MAX_NOTIFY_BODY_LEN) for b in raw_bodies if isinstance(b, str)]
+        bodies = [b for b in bodies if b]
+        if not bodies or not should_continue():
+            finish(0, cancelled=not should_continue())
+
+        sent = notify_bodies(bodies, should_continue=should_continue)
+        finish(sent, cancelled=not should_continue())
+    except PollTimeout:
+        _unlink_state_file(PENDING_NOTIFY_FILE)
+        finish(0, cancelled=True)
+    finally:
+        _disarm_alarm()
+        if has_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def main():
     global _LAST_ENDPOINT
+    if len(sys.argv) > 1:
+        cmd = sys.argv[1]
+        if cmd == "cancel-notify":
+            if len(sys.argv) != 4:
+                die("unknown command")
+            cancel_notify(sys.argv[2], sys.argv[3])
+        elif cmd == "dispatch-notify":
+            if len(sys.argv) != 5:
+                die("unknown command")
+            dispatch_notify(sys.argv[2], sys.argv[3], sys.argv[4])
+        else:
+            die("unknown command")
+
     if not URL or not API_KEY:
         die("not configured")
 
     _LAST_ENDPOINT = None
-
-    if len(sys.argv) > 1:
-        die("unknown command")
 
     _start_deadline(POLL_DEADLINE_SEC)
     try:
@@ -1498,6 +1688,7 @@ def main():
             # Prune so a request approved elsewhere cannot re-notify if it somehow
             # returns to pending, and so the file tracks the queue rather than growing.
             save_json(SEEN_FILE, [])
+            _unlink_state_file(PENDING_NOTIFY_FILE)
             _disarm_alarm()
             print(json.dumps({"ok": True, "pending": 0, "requests": [], "truncated": False,
                               "endpoint": current_endpoint()}))
@@ -1574,11 +1765,13 @@ def main():
 
         ids = [o["id"] for o in out]
         seen_raw = load_json(SEEN_FILE, None)
+        notify_token = ""
 
         if seen_raw is None:
             # First run: adopt the existing backlog silently. Toasting a queue that
             # has been sitting there for days is noise, not news.
             save_json(SEEN_FILE, ids)
+            _unlink_state_file(PENDING_NOTIFY_FILE)
         else:
             if isinstance(seen_raw, list):
                 seen = {x for x in seen_raw if isinstance(x, int) and not isinstance(x, bool)}
@@ -1588,17 +1781,41 @@ def main():
             # The seen-set is always updated, even with notifications off, so turning
             # them on later announces what arrives next -- not the whole backlog.
             save_json(SEEN_FILE, ids)
-            if fresh and NOTIFY:
-                notify(fresh)
+            if STAGE_NOTIFY:
+                sess = _parse_notify_session(NOTIFY_SESSION)
+                ep = _parse_notify_epoch(NOTIFY_EPOCH_RAW)
+                if fresh and not _is_notify_cancelled(sess, ep):
+                    bodies = _build_notify_bodies(fresh)
+                    tok = os.urandom(16).hex()
+                    staged = {
+                        "token": tok,
+                        "expires_at": time.time() + PENDING_NOTIFY_TTL_SEC,
+                        "bodies": bodies,
+                    }
+                    if bodies and save_json(PENDING_NOTIFY_FILE, staged):
+                        notify_token = tok
+                    else:
+                        _unlink_state_file(PENDING_NOTIFY_FILE)
+                else:
+                    _unlink_state_file(PENDING_NOTIFY_FILE)
+            elif NOTIFY:
+                _unlink_state_file(PENDING_NOTIFY_FILE)
+                if fresh:
+                    notify(fresh)
+            else:
+                _unlink_state_file(PENDING_NOTIFY_FILE)
 
         _disarm_alarm()
-        print(json.dumps({
+        result = {
             "ok": True,
             "pending": pending,
             "requests": out,
             "truncated": pending > len(out) or over_limit,
             "endpoint": current_endpoint(),
-        }))
+        }
+        if notify_token:
+            result["notify_token"] = notify_token
+        print(json.dumps(result))
     except PollTimeout:
         die("poll timed out")
     finally:

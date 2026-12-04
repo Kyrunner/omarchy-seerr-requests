@@ -104,7 +104,7 @@ check "no temp file left behind" \
 # ---------------------------------------------------------------- 6. symlinked parent
 # Round 3: the state root itself (XDG_STATE_HOME / ~/.local/state) swapped for a
 # symlink. Every write would land wherever it points; it must be refused.
-rm -rf "$WORK/real" "$WORK/linked"; mkdir -p "$WORK/real"
+rm -rf "$WORK/real" "$WORK/linked"; mkdir -p "$WORK/real"; chmod 0700 "$WORK/real"
 ln -s "$WORK/real" "$WORK/linked"
 XDG_STATE_HOME="$WORK/linked" run_py <<'PY' >/dev/null 2>&1
 import poll
@@ -121,6 +121,20 @@ import poll
 print(poll.load_json(poll.ENDPOINT_FILE, "default"))
 PY
 )"
+
+printf '{"token":"deadbeef"}\n' > "$WORK/real/omarchy-seerr/pending_notify.json"
+XDG_STATE_HOME="$WORK/linked" run_py <<'PY' >/dev/null 2>&1
+import poll
+poll._unlink_state_file(poll.PENDING_NOTIFY_FILE)
+PY
+check "symlinked state root is not unlinked through" \
+  "present" "$([ -e "$WORK/real/omarchy-seerr/pending_notify.json" ] && echo present || echo absent)"
+XDG_STATE_HOME="$WORK/real" run_py <<'PY' >/dev/null 2>&1
+import poll
+poll._unlink_state_file(poll.PENDING_NOTIFY_FILE)
+PY
+check "_unlink_state_file deletes regular state file inside safe dir" \
+  "absent" "$([ -e "$WORK/real/omarchy-seerr/pending_notify.json" ] && echo present || echo absent)"
 
 # ---------------------------------------------------------------- 7. symlink higher up
 # Not just the last parent: a symlink two levels above the state dir.

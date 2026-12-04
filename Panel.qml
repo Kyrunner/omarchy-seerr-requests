@@ -74,7 +74,7 @@ Panel {
   SeerrService {
     id: seerr
     refreshIntervalSec: (root.settings && root.settings.refreshIntervalSec) ? root.settings.refreshIntervalSec : 60
-    notifyOnNew: (root.settings && root.settings.notifyOnNew !== undefined) ? root.settings.notifyOnNew : true
+    notifyOnNew: (root.settings && root.settings.notifyOnNew !== undefined) ? !!root.settings.notifyOnNew : true
   }
 
   BarIconButton {

@@ -156,10 +156,36 @@ session bus (`DBUS_SESSION_BUS_ADDRESS` or `$XDG_RUNTIME_DIR/bus`, with
 `poll.py` never spawns `notify-send` or any helper process, so requester names
 and media details never appear in process arguments. Notifications are capped
 at 5 per poll (collapsing any overflow into a single summary toast), bounded by
-the poll deadline, with control characters stripped, `<`/`>`/`&` escaped, and
-body capped at 300 characters:
+the poll/notify deadlines, with control characters stripped, `<`/`>`/`&` escaped,
+and body capped at 300 characters:
 
 > **Request needs approval** — user requested Night of the Living Dead (1968)
+
+The widget decouples network polling from notification delivery so toggling
+`notifyOnNew` off cannot leak details from an in-flight poll or multi-toast
+burst:
+
+1. `SeerrService.qml` never invokes `--notify`. When `notifyOnNew` is enabled, it
+   starts `backend.sh --stage-notify <session> <epoch>` (`pollNotifyEpoch`),
+   which checks `notify_cancel.json` before staging up to 5 sanitized bodies and
+   a consume-once 32-hex `notify_token` (`expires_at`: 30s) in
+   `pending_notify.json` (`0600`) without touching D-Bus.
+2. When the poll finishes, `SeerrService.qml` checks
+   `svc.notifyOnNew && svc.pollNotifyEpoch === svc.notifyEpoch` *after* the
+   HTTP round-trip. Only if still opted in at that same epoch does it launch
+   `notifyProc` (`backend.sh dispatch-notify <token> <session> <epoch>`, passing
+   only opaque hex/decimal arguments — never titles or requester names);
+   otherwise it invokes `cancel-notify` to unlink `pending_notify.json`.
+3. Turning `notifyOnNew` off increments `notifyEpoch`, records `optOutEpoch`,
+   clears any queued token, terminates an active `notifyProc` (`SIGTERM`), and
+   runs `backend.sh cancel-notify <session> <optOutEpoch>` to unlink
+   `pending_notify.json` and advance `notify_cancel.json`.
+4. `dispatch-notify` and `cancel-notify` run in `backend.sh` *before* loading
+   `config.json`, so they never read config files or receive `SEERR_API_KEY`.
+   `dispatch-notify` unlinks `pending_notify.json` immediately on consume and
+   checks `(not _notify_aborted) and (not _is_notify_cancelled(session, epoch))`
+   before opening D-Bus and again before every individual `Notify` socket send
+   (while its `SIGTERM` handler aborts mid-call if stopped on opt-out).
 
 Seen IDs persist to `~/.local/state/omarchy-seerr/seen.json`. Without that, every
 shell restart re-toasts every pending request — the behavior that gets a plugin
