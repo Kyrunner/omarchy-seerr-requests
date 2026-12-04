@@ -250,24 +250,35 @@ Panel {
           Repeater {
             model: seerr.requests
             delegate: RowLayout {
+              id: row
               required property var modelData
               Layout.fillWidth: true
               spacing: Style.space(8)
 
-              readonly property bool busy: seerr.busyId === modelData.id
-              readonly property bool failed: seerr.failedId === modelData.id
+              readonly property bool validId: typeof modelData.id === "number"
+                                              && isFinite(modelData.id)
+                                              && Math.floor(modelData.id) === modelData.id
+                                              && modelData.id > 0
+              readonly property bool busy: validId && seerr.busyId > 0 && seerr.busyId === modelData.id
+              readonly property bool failed: validId && seerr.failedId > 0 && seerr.failedId === modelData.id
+              readonly property bool validWebUrl: typeof modelData.web_url === "string"
+                                                  && /^https?:\/\//i.test(modelData.web_url)
+              readonly property bool validPoster: typeof modelData.poster === "string"
+                                                  && modelData.poster.indexOf("..") === -1
+                                                  && /^https:\/\/image\.tmdb\.org\/t\/p\/w185\/[A-Za-z0-9_.-]{1,128}$/.test(modelData.poster)
 
               Image {
                 Layout.alignment: Qt.AlignTop
-                visible: !!modelData.poster
-                source: modelData.poster || ""
+                visible: row.validPoster
+                source: row.validPoster ? modelData.poster : ""
                 sourceSize.width: Style.space(92)   // 2x the slot: TMDB w185 downscaled stays crisp on HiDPI
+                sourceSize.height: Style.space(138) // 2x the 2:3 slot so decode size is bounded in both axes
                 Layout.preferredWidth: Style.space(46)
                 Layout.preferredHeight: Style.space(69)   // posters are 2:3
                 fillMode: Image.PreserveAspectFit
                 smooth: true
                 asynchronous: true                  // never let a slow CDN stall the panel
-                opacity: parent.busy ? 0.4 : 1.0
+                opacity: row.busy ? 0.4 : 1.0
               }
 
               ColumnLayout {
@@ -280,20 +291,25 @@ Panel {
                   textFormat: Text.PlainText
                   Layout.fillWidth: true
                   text: modelData.title + (modelData.year ? " (" + modelData.year + ")" : "")
-                  color: titleMouse.containsMouse ? root.urgent : root.foreground
+                  color: (titleMouse.containsMouse && row.validWebUrl) ? root.urgent : root.foreground
                   font.family: root.fontFamily
                   font.bold: true
-                  font.underline: titleMouse.containsMouse
+                  font.underline: titleMouse.containsMouse && row.validWebUrl
                   wrapMode: Text.WordWrap
+                  maximumLineCount: 3
+                  elide: Text.ElideRight
 
                   MouseArea {
                     id: titleMouse
                     anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
+                    enabled: row.validWebUrl
+                    hoverEnabled: row.validWebUrl
+                    cursorShape: row.validWebUrl ? Qt.PointingHandCursor : Qt.ArrowCursor
                     onClicked: {
-                      Qt.openUrlExternally(modelData.web_url)
-                      root.close()   // opening a browser over the panel leaves it stranded
+                      if (/^https?:\/\//i.test(modelData.web_url)) {
+                        Qt.openUrlExternally(modelData.web_url)
+                        root.close()   // opening a browser over the panel leaves it stranded
+                      }
                     }
                   }
                 }
@@ -307,14 +323,16 @@ Panel {
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   wrapMode: Text.WordWrap
+                  maximumLineCount: 3
+                  elide: Text.ElideRight
                 }
 
                 Text {
                   textFormat: Text.PlainText
                   Layout.fillWidth: true
-                  visible: parent.parent.busy || parent.parent.failed
-                  text: parent.parent.busy ? "working…" : "did not go through"
-                  color: parent.parent.failed ? root.urgent : root.dim
+                  visible: row.busy || row.failed
+                  text: row.busy ? "working…" : "did not go through"
+                  color: row.failed ? root.urgent : root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                 }
@@ -326,7 +344,7 @@ Panel {
                 tooltipText: "Approve"
                 foreground: root.dim
                 hoverColor: root.accent
-                enabled: seerr.busyId === 0
+                enabled: seerr.busyId === 0 && row.validId
                 onClicked: seerr.approve(modelData.id)
               }
 
@@ -336,7 +354,7 @@ Panel {
                 tooltipText: "Decline"
                 foreground: root.dim
                 hoverColor: root.urgent
-                enabled: seerr.busyId === 0
+                enabled: seerr.busyId === 0 && row.validId
                 onClicked: seerr.decline(modelData.id)
               }
             }

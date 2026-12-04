@@ -36,8 +36,8 @@ stay exactly as written. Get the key from Settings → General → API Key in Se
 |-----|---------|
 | `url` | Primary API endpoint (LAN or loopback; polled all day). Must be verified `https://` for any non-loopback address — plain `http://` is permitted only for loopback (`127.0.0.0/8`, `::1`), enforced on the socket before the API key is sent. For a single public endpoint, set `url` to it and omit `public_url`. |
 | `api_key` | Seerr API key. Needs approve/decline rights. |
-| `web_base` | Address used only for browser links, so a click works away from home. Defaults to `url`. |
-| `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` (non-loopback) and `public_url` enforce TLS 1.2+ with CA chain and hostname verification (install any private/LAN CA into the system trust store, e.g. `trust anchor`); redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each poll is bounded by a 15s whole-poll deadline (with a 20s watchdog in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
+| `web_base` | Address used only for browser links, so a click works away from home. Must be `https://` or loopback `http://` (no userinfo, query, or fragment). Defaults to `url`. |
+| `public_url` | Optional. Verified `https://` API address used only when `url` is unreachable, so the widget keeps working away from home. Both `url` (non-loopback) and `public_url` enforce TLS 1.2+ with CA chain and hostname verification (install any private/LAN CA into the system trust store, e.g. `trust anchor`); environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored, redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each operation is bounded by a whole-worker deadline (`14s` for polls and `12s` for approve/decline actions in `poll.py`, `18s` `timeout` in `backend.sh`, and `20s` poll/action watchdogs in the widget). Defaults to `web_base`; set it to `""` if Seerr must never be polled from outside the LAN. |
 
 With a public address, the LAN one is tried first and the public one only on
 failure. That order matters: this widget polls all day, and pointing that at a
@@ -93,8 +93,8 @@ Everything here is already present on a stock Omarchy install:
 | | |
 |---|---|
 | Seerr | The server this talks to. Developed against **3.4.1**. Seerr is the merged successor to Overseerr and Jellyseerr; older Jellyseerr installs should migrate first. |
-| `bash`, `curl` | Config parsing and every HTTP call |
-| `python3` | Poll logic and JSON. Standard library only — nothing to `pip install`. |
+| `bash`, `timeout` | Config wrapper and outer 18s worker deadline (`timeout` from GNU coreutils; falls back to direct `exec` if absent) |
+| `python3` | All HTTP/HTTPS calls, JSON parsing, state caching, and approve/decline actions. Standard library only — nothing to `pip install`. |
 | `libnotify` | `notify-send`, for the new-request toast. Missing it degrades to no toasts rather than breaking the poll. |
 
 The bar icon is an SVG, which needs `qt6-svg` — already a hard dependency of
@@ -122,15 +122,18 @@ directly over SSH:
 ./backend.sh decline 140
 ```
 
-Failures are distinct on purpose — `not configured`, `unreachable`,
-`auth failed`, `tls verify failed`, `http 500` — because a dead API key must
-never render as an empty queue.
+Failures are distinct on purpose — `not configured`, `bad config`, `unreachable`,
+`auth failed`, `tls verify failed`, `invalid response`, `poll timed out`, `timed out`,
+`http 500` — because a dead API key or broken server must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
 
 - `seen.json` — request IDs already announced. Delete it to re-announce the
   current queue once.
-- `titles.json` — tmdbId → title/year/poster cache. Safe to delete; it refills.
+- `titles.json` — tmdbId → title/year/poster cache (capped at 500 entries). Safe
+  to delete; it refills.
+- `endpoint.json` — remembers the LAN vs `public_url` choice for 10 minutes. Safe
+  to delete; the next poll re-probes `url` first.
 
 ## Design
 

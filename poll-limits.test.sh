@@ -360,10 +360,21 @@ check "hung notify-send aborts remaining toasts after first timeout" "True" "$(g
 echo "QML worker watchdog and UI item cap:"
 check "SeerrService.qml defines maxItems" "present" "$(grep -q 'readonly property int maxItems: 50' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml slices requests to maxItems" "present" "$(grep -q 'items.slice(0, svc.maxItems)' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
+check "SeerrService.qml sanitizes items defensively" "present" "$(grep -q 'svc.sanitizeItems(' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml defines pollWatchdog timer" "present" "$(grep -q 'id: pollWatchdog' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
+check "SeerrService.qml defines actionWatchdog timer" "present" "$(grep -q 'id: actionWatchdog' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml stops poll on watchdog timeout" "present" "$(grep -q 'poll.running = false' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
+check "SeerrService.qml stops action on watchdog timeout" "present" "$(grep -q 'action.running = false' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "SeerrService.qml restarts pollWatchdog in refresh()" "present" "$(grep -q 'pollWatchdog.restart()' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
-check "backend.sh execs python3 directly for clean watchdog termination" "present" "$(grep -q 'exec python3 "\$DIR/poll.py"' "$PLUGIN/backend.sh" && echo present || echo missing)"
+check "SeerrService.qml restarts actionWatchdog in act()" "present" "$(grep -q 'actionWatchdog.restart()' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
+check "SeerrService.qml queues refresh when poll already running" "present" "$(grep -q 'svc.refreshQueued = true' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
+check "SeerrService.qml has onExited fallback on processes" "2" "$(grep -c 'onExited:' "$PLUGIN/SeerrService.qml")"
+check "Panel.qml guards busy/failed against id <= 0" "present" "$(grep -q 'seerr.busyId > 0 && seerr.busyId === modelData.id' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "Panel.qml guards openUrlExternally to http(s)" "present" "$(grep -q 'if (/\^https?:\\/\\//i\.test(modelData\.web_url))' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "Panel.qml bounds poster decode height" "present" "$(grep -q 'sourceSize.height: Style.space(138)' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "Panel.qml clamps title and meta line count" "2" "$(grep -c 'maximumLineCount: 3' "$PLUGIN/Panel.qml")"
+check "backend.sh wraps poll.py in timeout --foreground -k 2 18" "present" "$(grep -q 'timeout --foreground -k 2 18 python3 "\$DIR/poll.py"' "$PLUGIN/backend.sh" && echo present || echo missing)"
+check "backend.sh falls back to exec python3 when timeout absent" "present" "$(grep -q 'exec python3 "\$DIR/poll.py"' "$PLUGIN/backend.sh" && echo present || echo missing)"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

@@ -91,7 +91,10 @@ class Catch(H):
 
 class Big(H):
     def do_GET(self):
-        reply(self, 200, b'{"pending": 0, "pad": "' + b"x" * (5 * 1024 * 1024) + b'"}')
+        try:
+            reply(self, 200, b'{"pending": 0, "pad": "' + b"x" * (5 * 1024 * 1024) + b'"}')
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class RogueTLS(H):
@@ -163,6 +166,29 @@ run "api_key empty"          '"error":"bad config"'     "{\"url\":\"$U\",\"api_k
 run "api_key null"           '"error":"bad config"'     "{\"url\":\"$U\",\"api_key\":null,\"web_base\":\"https://web.example\"}"
 run "url absent"             '"error":"bad config"'     "{\"api_key\":\"$GOOD_KEY\"}"
 run "url empty"              '"error":"bad config"'     "{\"url\":\"\",\"api_key\":\"$GOOD_KEY\"}"
+run "url with newline"       '"error":"bad config"'     "{\"url\":\"$U\\ninjected\",\"api_key\":\"$GOOD_KEY\"}"
+run "api_key with newline"   '"error":"bad config"'     "{\"url\":\"$U\",\"api_key\":\"foo\\nbar\"}"
+run "api_key with CR"        '"error":"bad config"'     "{\"url\":\"$U\",\"api_key\":\"foo\\rbar\"}"
+run "api_key with NUL"       '"error":"bad config"'     "{\"url\":\"$U\",\"api_key\":\"foo\\u0000bar\"}"
+run "non-string api_key"     '"error":"bad config"'     "{\"url\":\"$U\",\"api_key\":12345}"
+run "non-string web_base"    '"error":"bad config"'     "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\",\"web_base\":true}"
+run "non-string public_url"  '"error":"bad config"'     "{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\",\"public_url\":[\"x\"]}"
+
+# FIFO and directory config paths must be rejected immediately without blocking.
+mkfifo "$WORK/cfg.fifo"
+out_fifo=$(OMARCHY_SEERR_CONFIG="$WORK/cfg.fifo" "$PLUGIN/backend.sh" 2>&1)
+if [[ "$out_fifo" == *'"error":"bad config"'* ]]; then
+  pass=$((pass + 1)); echo "  ok    FIFO config path rejected without blocking"
+else
+  fail=$((fail + 1)); echo "  FAIL  FIFO config path: got $out_fifo"
+fi
+mkdir -p "$WORK/cfg.dir"
+out_dir=$(OMARCHY_SEERR_CONFIG="$WORK/cfg.dir" "$PLUGIN/backend.sh" 2>&1)
+if [[ "$out_dir" == *'"error":"bad config"'* ]]; then
+  pass=$((pass + 1)); echo "  ok    directory config path rejected"
+else
+  fail=$((fail + 1)); echo "  FAIL  directory config path: got $out_dir"
+fi
 
 echo "credentials:"
 run "a wrong key is still an auth failure" '"error": "auth failed"' "{\"url\":\"$U\",\"api_key\":\"nope\"}"
@@ -234,6 +260,10 @@ run "an IPv6 link-local literal IP over http:// is refused" "$LOOPBACK_ERR" "{\"
 run "a public literal IP in url over http:// is refused" "$LOOPBACK_ERR" "{\"url\":\"http://203.0.113.10:5055\",\"api_key\":\"$GOOD_KEY\"}"
 run "an action refuses a private literal IP over http://" "$LOOPBACK_ACT_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\"}" approve 7
 run "a non-http scheme in url is refused" "$LOOPBACK_ERR" "{\"url\":\"file:///etc/passwd\",\"api_key\":\"$GOOD_KEY\"}"
+run "url with userinfo is refused" '"error": "url must not contain credentials"' "{\"url\":\"https://user:pass@127.0.0.1:$TLS_PORT\",\"api_key\":\"$GOOD_KEY\"}"
+run "url with query is refused" '"error": "url must not contain query or fragment"' "{\"url\":\"https://127.0.0.1:$TLS_PORT?a=1\",\"api_key\":\"$GOOD_KEY\"}"
+run "url with fragment is refused" '"error": "url must not contain query or fragment"' "{\"url\":\"https://127.0.0.1:$TLS_PORT#frag\",\"api_key\":\"$GOOD_KEY\"}"
+run "url with invalid port is refused" '"error": "invalid url"' "{\"url\":\"https://127.0.0.1:99999\",\"api_key\":\"$GOOD_KEY\"}"
 run "plain-HTTP private url is refused even when public_url is set" "$LOOPBACK_ERR" "{\"url\":\"http://10.0.0.10:5055\",\"api_key\":\"$GOOD_KEY\",\"public_url\":\"$UT\"}"
 # Expired sticky public choice triggering automatic LAN re-probe must still refuse
 # a plain-HTTP private LAN URL before touching the network.
@@ -264,6 +294,78 @@ if [ ! -e "$ROGUE_LOG" ]; then
   pass=$((pass + 1)); echo "  ok    LAN re-probe never sent the key to the rogue HTTPS peer"
 else
   fail=$((fail + 1)); echo "  FAIL  LAN re-probe leaked the key to a rogue HTTPS peer"
+fi
+
+echo "proxy refusal:"
+if SEERR_API_KEY="$GOOD_KEY" SSL_CERT_FILE="$SSL_CERT_FILE" python3 -B - "$PLUGIN" "$TLS_PORT" "$PORT" "$GOOD_KEY" "$WORK" <<'PY'
+import json, os, socket, subprocess, sys, threading, urllib.request
+sys.path.insert(0, sys.argv[1])
+tls_port, plain_port, key, work = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+import poll
+
+proxy_hits = []
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+proxy_port = srv.getsockname()[1]
+srv.listen(5)
+
+def accept_loop():
+    srv.settimeout(0.5)
+    while not stop.is_set():
+        try:
+            conn, _ = srv.accept()
+            proxy_hits.append(conn.recv(1024))
+            conn.close()
+        except socket.timeout:
+            pass
+        except OSError:
+            break
+
+stop = threading.Event()
+t = threading.Thread(target=accept_loop, daemon=True)
+t.start()
+
+cfg = os.path.join(work, "proxy-cfg.json")
+with open(cfg, "w") as f:
+    json.dump({"url": "https://127.0.0.1:%d" % tls_port, "api_key": key, "public_url": ""}, f)
+
+env = os.environ.copy()
+env["OMARCHY_SEERR_CONFIG"] = cfg
+env["XDG_STATE_HOME"] = os.path.join(work, "proxy-state")
+env["HTTPS_PROXY"] = "http://127.0.0.1:%d" % proxy_port
+env["HTTP_PROXY"] = "http://127.0.0.1:%d" % proxy_port
+env["https_proxy"] = "http://127.0.0.1:%d" % proxy_port
+env["http_proxy"] = "http://127.0.0.1:%d" % proxy_port
+
+res = subprocess.run([os.path.join(sys.argv[1], "backend.sh")], env=env, capture_output=True, text=True, timeout=10)
+stop.set()
+srv.close()
+assert res.returncode == 0, "rc=%d out=%s err=%s" % (res.returncode, res.stdout, res.stderr)
+payload = json.loads(res.stdout)
+assert payload["ok"] is True
+assert not proxy_hits, "HTTPS_PROXY received traffic: %r" % (proxy_hits,)
+
+# Explicit proxy on Request is also refused in both HTTP and HTTPS handlers.
+for scheme, p, handler in (
+    ("http", plain_port, poll._LoopbackHTTPHandler()),
+    ("https", tls_port, poll._VerifiedHTTPSHandler()),
+):
+    req = urllib.request.Request("%s://127.0.0.1:%d/api/v1/request/count" % (scheme, p))
+    req.set_proxy("127.0.0.1:%d" % proxy_port, scheme)
+    try:
+        if scheme == "http":
+            handler.http_open(req)
+        else:
+            handler.https_open(req)
+        raise AssertionError("expected EndpointRefused for proxied %s request" % scheme)
+    except poll.EndpointRefused:
+        pass
+PY
+then
+  pass=$((pass + 1)); echo "  ok    HTTPS_PROXY/HTTP_PROXY ignored and proxied requests refused"
+else
+  fail=$((fail + 1)); echo "  FAIL  proxy refusal check failed"
 fi
 
 if SEERR_API_KEY="$GOOD_KEY" python3 - "$PLUGIN" "$PORT" "$GOOD_KEY" "$WORK/seen-key.txt" <<'PY'

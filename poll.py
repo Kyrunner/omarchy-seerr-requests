@@ -21,15 +21,22 @@ home without sending an all-day poll across the public edge while at home. The
 approve/decline actions live here too, so they take the same road as the poll.
 """
 
+import html
 import http.client
+import io
 import ipaddress
 import json
+import math
 import os
+import re
+import select
+import signal
 import socket
 import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -60,19 +67,35 @@ PUBLIC_TIMEOUT = 10
 MAX_ITEMS = 50
 POSTER_BASE = "https://image.tmdb.org/t/p/w185"
 
-# Whole-poll wall-clock budget (monotonic seconds) and notification bounds.
+# Whole-operation wall-clock budgets (monotonic seconds) and notification bounds.
 # Keeps a slow, stalled, or hostile server (or a wedged notification daemon)
-# from occupying the single poll worker across refresh intervals.
-POLL_DEADLINE_SEC = 15.0
+# from occupying the single poll or action worker across refresh intervals.
+POLL_DEADLINE_SEC = 14.0
+ACTION_DEADLINE_SEC = 12.0
 NOTIFY_TIMEOUT = 5.0
 MAX_NOTIFICATIONS = 5
 
 # A reply is read up to this many bytes and no further. The largest real one is a
 # page of MAX_ITEMS requests, a few hundred KB; anything past this is not Seerr.
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_STATE_BYTES = 1 * 1024 * 1024
+MAX_TITLES_CACHE = 500
+
+# Bounds for strings emitted to QML and notify-send.
+MAX_TITLE_LEN = 200
+MAX_REQUESTER_LEN = 100
+MAX_SEASONS_LEN = 80
+MAX_YEAR_LEN = 10
+MAX_CREATED_AT_LEN = 40
+MAX_NOTIFY_BODY_LEN = 300
+
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
+_POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{1,128}$")
 
 
 def die(msg):
+    _disarm_alarm()
     print(json.dumps({"ok": False, "error": msg, "pending": 0, "requests": []}))
     sys.exit(1)
 
@@ -89,17 +112,40 @@ class EndpointRefused(Exception):
 
 
 class PollTimeout(Exception):
-    """The whole-poll deadline expired before the operation completed."""
+    """The whole-operation deadline expired before completion."""
 
 
 _deadline = None
 
 
+def _on_alarm(_signum, _frame):
+    raise PollTimeout("poll timed out")
+
+
+def _disarm_alarm():
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "setitimer"):
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        except (OSError, ValueError):
+            pass
+
+
 def _start_deadline(seconds=None):
-    """Start (or reset) the monotonic whole-poll deadline."""
+    """Start (or reset) the monotonic whole-operation deadline and OS SIGALRM."""
     global _deadline
     limit = POLL_DEADLINE_SEC if seconds is None else seconds
-    _deadline = None if limit is None else (time.monotonic() + limit)
+    if limit is None:
+        _deadline = None
+        _disarm_alarm()
+        return
+    _deadline = time.monotonic() + limit
+    if (
+        threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "setitimer")
+        and hasattr(signal, "SIGALRM")
+    ):
+        signal.signal(signal.SIGALRM, _on_alarm)
+        signal.setitimer(signal.ITIMER_REAL, max(0.01, float(limit)))
 
 
 def _remaining():
@@ -110,13 +156,44 @@ def _remaining():
 
 
 def _effective_timeout(timeout):
-    """Clamp a per-call socket timeout to the remaining whole-poll budget."""
+    """Clamp a per-call socket timeout to the remaining whole-operation budget."""
     rem = _remaining()
     if rem is None:
         return timeout
     if rem <= 0:
         raise PollTimeout("poll timed out")
     return rem if timeout is None else min(timeout, rem)
+
+
+def _compute_req_deadline(timeout):
+    """Return a single monotonic deadline bounded by both per-call timeout and _deadline."""
+    now = time.monotonic()
+    call_dl = None if timeout is None else (now + timeout)
+    if _deadline is None:
+        return call_dl
+    if _deadline <= now:
+        raise PollTimeout("poll timed out")
+    return _deadline if call_dl is None else min(_deadline, call_dl)
+
+
+def _raise_deadline_timeout():
+    rem_global = _remaining()
+    if rem_global is not None and rem_global <= 0:
+        raise PollTimeout("poll timed out")
+    raise socket.timeout("timed out")
+
+
+def _step_remaining(req_deadline):
+    """Remaining seconds for an individual I/O step against req_deadline and _deadline."""
+    now = time.monotonic()
+    if _deadline is not None and _deadline <= now:
+        raise PollTimeout("poll timed out")
+    if req_deadline is None:
+        return None
+    rem = req_deadline - now
+    if rem <= 0:
+        _raise_deadline_timeout()
+    return rem
 
 
 # Plain HTTP is permitted only for loopback (127.0.0.0/8 and ::1/128). Private
@@ -142,66 +219,187 @@ def _is_loopback_ip(addr):
     return any(ip.version == net.version and ip in net for net in _LOOPBACK_NETS)
 
 
+def _is_literal_ip(host):
+    if not isinstance(host, str) or not host:
+        return False
+    h = host.strip("[]").split("%", 1)[0]
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_with_deadline(host, port, deadline):
+    """Resolve (host, port) without exceeding a monotonic deadline.
+
+    Literal IPs use the synchronous AI_NUMERICHOST fast-path; hostnames resolve
+    in a daemon thread joined with the remaining budget so a hung resolver
+    cannot stretch past the deadline.
+    """
+    rem = _step_remaining(deadline)
+    if _is_literal_ip(host):
+        return socket.getaddrinfo(
+            host, port, 0, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST
+        )
+
+    box = []
+    err = []
+
+    def _worker():
+        try:
+            box.append(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except BaseException as exc:
+            err.append(exc)
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=rem)
+    if t.is_alive():
+        _raise_deadline_timeout()
+    if err:
+        raise err[0]
+    return box[0] if box else []
+
+
+class _DeadlineRawIO(io.RawIOBase):
+    """RawIOBase wrapper clamping every socket read to a single monotonic deadline."""
+
+    def __init__(self, raw, sock, deadline):
+        self._raw = raw
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self):
+        return True
+
+    def fileno(self):
+        return self._raw.fileno()
+
+    def readinto(self, b):
+        rem = _step_remaining(self._deadline)
+        if rem is not None:
+            self._sock.settimeout(rem)
+        try:
+            return self._raw.readinto(b)
+        except (socket.timeout, TimeoutError):
+            _raise_deadline_timeout()
+
+    def close(self):
+        try:
+            self._raw.close()
+        finally:
+            super().close()
+
+
+class _DeadlineSocket:
+    """Socket proxy enforcing one monotonic deadline across sends, headers, and body."""
+
+    def __init__(self, sock, deadline):
+        self._sock = sock
+        self._deadline = deadline
+
+    def sendall(self, data, flags=0):
+        view = memoryview(data).cast("B")
+        sent = 0
+        total = len(view)
+        while sent < total:
+            rem = _step_remaining(self._deadline)
+            if rem is not None:
+                self._sock.settimeout(rem)
+            try:
+                n = self._sock.send(view[sent:], flags) if flags else self._sock.send(view[sent:])
+            except (socket.timeout, TimeoutError):
+                _raise_deadline_timeout()
+            if n <= 0:
+                raise OSError("socket connection broken")
+            sent += n
+
+    def makefile(self, mode="rb", buffering=None, *args, **kwargs):
+        raw = self._sock.makefile("rb", buffering=0)
+        wrapped = _DeadlineRawIO(raw, self._sock, self._deadline)
+        if buffering == 0:
+            return wrapped
+        bufsize = io.DEFAULT_BUFFER_SIZE if (buffering is None or buffering < 0) else buffering
+        return io.BufferedReader(wrapped, buffer_size=bufsize)
+
+    def close(self):
+        return self._sock.close()
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _connect_sock(infos, req_deadline, source_address, loopback_only=False):
+    last_err = None
+    for af, socktype, proto, _canonname, sockaddr in infos:
+        sock = None
+        try:
+            rem = _step_remaining(req_deadline)
+            sock = socket.socket(af, socktype, proto)
+            if rem is not None:
+                sock.settimeout(rem)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            if loopback_only and not _is_loopback_ip(sock.getpeername()[0]):
+                raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            return sock
+        except (EndpointRefused, PollTimeout):
+            if sock is not None:
+                sock.close()
+            raise
+        except (socket.timeout, TimeoutError) as e:
+            last_err = e
+            if sock is not None:
+                sock.close()
+            rem_global = _remaining()
+            if rem_global is not None and rem_global <= 0:
+                raise PollTimeout("poll timed out")
+            if req_deadline is not None and req_deadline <= time.monotonic():
+                raise
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                sock.close()
+    if last_err is not None:
+        raise last_err
+    if loopback_only:
+        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+    raise OSError("could not connect")
+
+
 class _LoopbackHTTPConnection(http.client.HTTPConnection):
     """Plain HTTP connection restricted strictly to loopback IP addresses.
 
-    Resolves the host once, requires every returned IP to be loopback, connects
-    directly to that verified sockaddr (eliminating DNS-rebinding TOCTOU), and
-    checks getpeername() before returning so X-Api-Key is never written over
-    plain HTTP to any non-loopback peer.
+    Resolves the host once within the active deadline, requires every returned
+    IP to be loopback, connects directly to that verified sockaddr (eliminating
+    DNS-rebinding TOCTOU), checks getpeername() before returning, and wraps the
+    socket so sends, response headers, and response bodies all share one
+    monotonic deadline.
     """
 
     def connect(self):
         if self._tunnel_host:
             raise EndpointRefused("http proxy tunnel is not allowed")
-        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        base_tmo = None if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+        req_deadline = _compute_req_deadline(base_tmo)
+        infos = _resolve_with_deadline(self.host, self.port, req_deadline)
         if not infos or not all(_is_loopback_ip(info[4][0]) for info in infos):
             raise EndpointRefused(_HTTP_LOOPBACK_MSG)
-        last_err = None
-        for af, socktype, proto, _canonname, sockaddr in infos:
-            sock = None
-            try:
-                base_tmo = None if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
-                eff_tmo = _effective_timeout(base_tmo)
-                sock = socket.socket(af, socktype, proto)
-                if eff_tmo is not None:
-                    sock.settimeout(eff_tmo)
-                if self.source_address:
-                    sock.bind(self.source_address)
-                sock.connect(sockaddr)
-                if not _is_loopback_ip(sock.getpeername()[0]):
-                    raise EndpointRefused(_HTTP_LOOPBACK_MSG)
-                try:
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                except OSError:
-                    pass
-                self.sock = sock
-                return
-            except (EndpointRefused, PollTimeout):
-                if sock is not None:
-                    sock.close()
-                raise
-            except (socket.timeout, TimeoutError) as e:
-                last_err = e
-                if sock is not None:
-                    sock.close()
-                rem = _remaining()
-                if rem is not None and rem <= 0:
-                    raise PollTimeout("poll timed out")
-            except OSError as e:
-                last_err = e
-                if sock is not None:
-                    sock.close()
-        if last_err is not None:
-            raise last_err
-        raise EndpointRefused(_HTTP_LOOPBACK_MSG)
+        sock = _connect_sock(infos, req_deadline, self.source_address, loopback_only=True)
+        self.sock = _DeadlineSocket(sock, req_deadline)
 
 
 class _LoopbackHTTPHandler(urllib.request.HTTPHandler):
-    """Enforce the loopback-only boundary on every plain-HTTP connection."""
+    """Enforce the loopback-only boundary and no-proxy rule on plain HTTP."""
 
     def http_open(self, req):
-        if req.has_proxy():
+        if req.has_proxy() or getattr(req, "_tunnel_host", None):
             raise EndpointRefused("http cannot use a proxy")
         return self.do_open(_LoopbackHTTPConnection, req)
 
@@ -222,24 +420,64 @@ def _tls_context():
     return _TLS_CACHE[1]
 
 
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    """Verified HTTPS connection enforcing one monotonic deadline across DNS,
+    TCP connect, TLS handshake, request send, response headers, and body reads."""
+
+    def connect(self):
+        if self._tunnel_host:
+            raise EndpointRefused("https proxy tunnel is not allowed")
+        base_tmo = None if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
+        req_deadline = _compute_req_deadline(base_tmo)
+        infos = _resolve_with_deadline(self.host, self.port, req_deadline)
+        if not infos:
+            raise OSError("could not resolve host")
+        sock = _connect_sock(infos, req_deadline, self.source_address, loopback_only=False)
+        tls_sock = None
+        try:
+            tls_sock = self._context.wrap_socket(
+                sock, server_hostname=self.host, do_handshake_on_connect=False
+            )
+            tls_sock.setblocking(False)
+            while True:
+                rem = _step_remaining(req_deadline)
+                try:
+                    tls_sock.do_handshake()
+                    break
+                except ssl.SSLWantReadError:
+                    r, _, _ = select.select([tls_sock], [], [], rem)
+                    if not r:
+                        _raise_deadline_timeout()
+                except ssl.SSLWantWriteError:
+                    _, w, _ = select.select([], [tls_sock], [], rem)
+                    if not w:
+                        _raise_deadline_timeout()
+            rem = _step_remaining(req_deadline)
+            tls_sock.settimeout(rem)
+        except Exception:
+            if tls_sock is not None:
+                try:
+                    tls_sock.close()
+                except OSError:
+                    pass
+            else:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            raise
+        self.sock = _DeadlineSocket(tls_sock, req_deadline)
+
+
 class _VerifiedHTTPSHandler(urllib.request.HTTPSHandler):
-    """Enforce verified TLS (CA chain + hostname check) on every HTTPS connection."""
+    """Enforce verified TLS (CA chain + hostname check) and no-proxy on HTTPS."""
 
     def https_open(self, req):
+        if req.has_proxy() or getattr(req, "_tunnel_host", None):
+            raise EndpointRefused("https cannot use a proxy")
         return self.do_open(
-            http.client.HTTPSConnection, req, context=_tls_context()
+            _DeadlineHTTPSConnection, req, context=_tls_context()
         )
-
-
-class _HttpsOnlyProxyHandler(urllib.request.ProxyHandler):
-    """Never send plain-HTTP loopback traffic through an environment HTTP proxy."""
-
-    def __init__(self):
-        proxies = {
-            k: v for k, v in urllib.request.getproxies().items()
-            if k.lower() == "https"
-        }
-        super().__init__(proxies)
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -252,16 +490,37 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(
-    _HttpsOnlyProxyHandler, _LoopbackHTTPHandler, _VerifiedHTTPSHandler, _NoRedirects
+    urllib.request.ProxyHandler({}),
+    _LoopbackHTTPHandler,
+    _VerifiedHTTPSHandler,
+    _NoRedirects,
 )
 
 
-def _validate_url(which, url):
-    parts = urllib.parse.urlsplit(url)
+def _has_ctrl_or_space(s):
+    return any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in s)
+
+
+def _validate_url(which, base):
+    if not isinstance(base, str) or not base or _has_ctrl_or_space(base):
+        raise EndpointRefused(
+            "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
+        )
+    try:
+        parts = urllib.parse.urlsplit(base)
+        port = parts.port
+    except ValueError:
+        raise EndpointRefused("invalid url")
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise EndpointRefused(
             "public_url must be https" if which == "public" else _HTTP_LOOPBACK_MSG
         )
+    if parts.username is not None or parts.password is not None:
+        raise EndpointRefused("url must not contain credentials")
+    if parts.query or parts.fragment:
+        raise EndpointRefused("url must not contain query or fragment")
+    if port is not None and not (1 <= port <= 65535):
+        raise EndpointRefused("invalid url")
     if which == "public" and parts.scheme != "https":
         raise EndpointRefused("public_url must be https")
     if parts.scheme == "http":
@@ -273,8 +532,56 @@ def _validate_url(which, url):
             raise EndpointRefused(_HTTP_LOOPBACK_MSG)
 
 
+def _validate_web_base(base):
+    """Return base if it is a safe https:// or loopback http:// browser URL, else ''."""
+    if not isinstance(base, str):
+        return ""
+    s = base.strip().rstrip("/")
+    if not s or _has_ctrl_or_space(s):
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(s)
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    if parts.query or parts.fragment:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+    if parts.scheme == "http":
+        host = parts.hostname.lower()
+        if host != "localhost" and not _is_loopback_ip(host):
+            return ""
+    return s
+
+
+def _sanitize_text(val, max_len):
+    if not isinstance(val, str):
+        return ""
+    cleaned = _CTRL_RE.sub(" ", val).strip()
+    return cleaned[:max_len]
+
+
+def _safe_poster_url(poster_path):
+    if not isinstance(poster_path, str):
+        return ""
+    if ".." in poster_path or not _POSTER_PATH_RE.fullmatch(poster_path):
+        return ""
+    return POSTER_BASE + poster_path
+
+
+def _validate_poster_url(url):
+    if not isinstance(url, str) or ".." in url:
+        return ""
+    return url if _POSTER_URL_RE.fullmatch(url) else ""
+
+
 def _read_bounded(resp, timeout):
-    """Read up to MAX_RESPONSE_BYTES within the remaining poll deadline.
+    """Read up to MAX_RESPONSE_BYTES within the remaining operation deadline.
 
     Uses read1() so each iteration performs at most one socket recv() and
     re-clamps the socket timeout against the monotonic deadline, preventing a
@@ -309,12 +616,12 @@ def _read_bounded(resp, timeout):
 
 
 def _call(which, base, path, method, timeout):
+    # Validate the configured base URL before appending API path/query: all
+    # unattended non-loopback requests require verified HTTPS, plain HTTP is
+    # allowed only for loopback, and userinfo/query/fragment/control chars on
+    # the configured base are refused before X-Api-Key is ever sent.
+    _validate_url(which, base)
     url = base + path
-    # All unattended non-loopback requests require verified HTTPS. Plain HTTP is
-    # allowed only for `url` when the actual connected address is loopback
-    # (127.0.0.0/8 or ::1), enforced here for literal IPs and on the socket in
-    # _LoopbackHTTPConnection for hostnames before X-Api-Key is sent.
-    _validate_url(which, url)
     eff = _effective_timeout(timeout)
     req = urllib.request.Request(
         url,
@@ -325,12 +632,31 @@ def _call(which, base, path, method, timeout):
         with _OPENER.open(req, timeout=eff) as r:
             if r.geturl() != url:
                 raise EndpointRefused("redirected")
-            raw = _read_bounded(r, eff).decode("utf-8")
-            return json.loads(raw) if raw.strip() else {}
+            if not (200 <= r.status < 300):
+                raise EndpointRefused("http %d" % r.status)
+            cl = r.headers.get("Content-Length") if getattr(r, "headers", None) is not None else None
+            if cl is not None:
+                try:
+                    if int(cl.strip()) > MAX_RESPONSE_BYTES:
+                        raise EndpointRefused("response too large")
+                except ValueError:
+                    pass
+            raw_bytes = _read_bounded(r, eff)
+            try:
+                raw = raw_bytes.decode("utf-8")
+                return json.loads(raw) if raw.strip() else {}
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                raise EndpointRefused("invalid response")
     except urllib.error.HTTPError as e:
-        if e.code in (401, 403):
-            raise AuthError("auth failed")
-        raise
+        try:
+            if e.code in (401, 403):
+                raise AuthError("auth failed")
+            raise
+        finally:
+            try:
+                e.close()
+            except Exception:
+                pass
     except (socket.timeout, TimeoutError):
         rem = _remaining()
         if rem is not None and rem <= 0:
@@ -347,34 +673,57 @@ def _call(which, base, path, method, timeout):
 # directly. A poll is one count call plus a detail call per pending item, and
 # the LAN timeout should be paid at most once per poll, not once per item.
 _chosen = None
+_LAST_ENDPOINT = None
+
+
+def _sticky_public_valid(state, now=None):
+    if not isinstance(state, dict) or state.get("which") != "public":
+        return False
+    raw_since = state.get("since")
+    if isinstance(raw_since, bool) or not isinstance(raw_since, (int, float)):
+        return False
+    since = float(raw_since)
+    if not math.isfinite(since):
+        return False
+    cur = time.time() if now is None else now
+    age = cur - since
+    return 0 <= age < PUBLIC_STICKY_SEC
 
 
 def api(path, method="GET"):
-    """Call Seerr, preferring the LAN address and falling back to the public one.
+    """Call Seerr with a single bounded iterative pass over unique endpoints.
 
-    The endpoint choice is persisted because this script runs as a fresh process
-    per poll: with no memory, every poll away from home would pay the LAN timeout
-    before falling back.
+    Tries [public, lan] when a valid sticky-public state exists, otherwise
+    [lan, public]. Each unique endpoint is attempted at most once per call, so
+    an unwritable endpoint.json can never cause recursion.
     """
-    global _chosen
+    global _chosen, _LAST_ENDPOINT
     if _chosen:
+        _LAST_ENDPOINT = _chosen[0]
         return _call(_chosen[0], _chosen[1], path, method, _chosen[2])
 
     state = load_json(ENDPOINT_FILE, {})
-    on_public = state.get("which") == "public"
-    fresh = (time.time() - float(state.get("since") or 0)) < PUBLIC_STICKY_SEC
+    if not isinstance(state, dict):
+        state = {}
+    sticky_public = _sticky_public_valid(state) and bool(PUBLIC_URL)
 
-    if on_public and fresh and PUBLIC_URL:
-        order = [("public", PUBLIC_URL, PUBLIC_TIMEOUT)]
+    candidates = []
+    if sticky_public:
+        candidates.append(("public", PUBLIC_URL, PUBLIC_TIMEOUT))
+        if URL and URL != PUBLIC_URL:
+            candidates.append(("lan", URL, LAN_TIMEOUT))
     else:
-        order = ([("lan", URL, LAN_TIMEOUT)] if URL else []) + \
-                ([("public", PUBLIC_URL, PUBLIC_TIMEOUT)] if PUBLIC_URL else [])
+        if URL:
+            candidates.append(("lan", URL, LAN_TIMEOUT))
+        if PUBLIC_URL and PUBLIC_URL != URL:
+            candidates.append(("public", PUBLIC_URL, PUBLIC_TIMEOUT))
 
     last = None
-    for which, base, tmo in order:
+    for which, base, tmo in candidates:
         try:
             result = _call(which, base, path, method, tmo)
             _chosen = (which, base, tmo)
+            _LAST_ENDPOINT = which
             if which != state.get("which") or which == "public":
                 save_json(ENDPOINT_FILE, {"which": which, "since": time.time()})
             return result
@@ -383,19 +732,21 @@ def api(path, method="GET"):
         except Exception as e:
             last = e
 
-    # A sticky public choice can go stale (came home, wifi changed). One retry of
-    # the full order beats staying wedged on an endpoint that is gone.
-    if on_public and fresh and URL:
+    if sticky_public:
         save_json(ENDPOINT_FILE, {})
-        return api(path, method)
 
     raise last or RuntimeError("no endpoint configured")
 
 
 def current_endpoint():
+    if _LAST_ENDPOINT:
+        return _LAST_ENDPOINT
     if _chosen:
         return _chosen[0]
-    return load_json(ENDPOINT_FILE, {}).get("which") or "lan"
+    state = load_json(ENDPOINT_FILE, {})
+    if isinstance(state, dict) and state.get("which") in ("lan", "public"):
+        return state["which"]
+    return "lan"
 
 
 def api_or_die(path):
@@ -454,7 +805,7 @@ def _check_ancestor(fd):
             raise PermissionError("a directory above the state directory is writable by others")
 
 
-def _state_dir_fd():
+def _state_dir_fd(create=True):
     """A descriptor for the state directory, or an exception.
 
     The directory is reached by walking its absolute path one component at a
@@ -478,7 +829,7 @@ def _state_dir_fd():
             if name in (".", ".."):
                 raise PermissionError("state path is not normalised")
             last = i == len(parts) - 1
-            nfd = _open_dir_at(fd, name, create=True)
+            nfd = _open_dir_at(fd, name, create=create)
             os.close(fd)
             fd = nfd
             if not last:
@@ -497,14 +848,35 @@ def _state_dir_fd():
 
 def load_json(path, default):
     dfd = None
+    fd = None
     try:
-        dfd = _state_dir_fd()
-        fd = os.open(os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
-        with os.fdopen(fd) as f:
-            return json.load(f)
+        dfd = _state_dir_fd(create=False)
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(os.path.basename(path), flags, dir_fd=dfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return default
+        if st.st_uid != os.getuid():
+            return default
+        if st.st_size > MAX_STATE_BYTES:
+            return default
+        f = os.fdopen(fd, "r", encoding="utf-8")
+        fd = None
+        with f:
+            raw = f.read(MAX_STATE_BYTES + 1)
+            if len(raw.encode("utf-8")) > MAX_STATE_BYTES:
+                return default
+            return json.loads(raw)
     except Exception:
         return default
     finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if dfd is not None:
             os.close(dfd)
 
@@ -515,27 +887,27 @@ def save_json(path, data):
 
     The temp name is random and created with O_EXCL, so a file already sitting
     at that name is a failure rather than something to write through; O_NOFOLLOW
-    means a symlink there is never followed. Without both, the predictable
-    "<file>.tmp" name let anything that could write this directory choose which
-    file the poll truncated.
+    means a symlink there is never followed. Returns True on success, False
+    otherwise.
     """
     name = os.path.basename(path)
     dfd = None
     tmp = None
     try:
-        dfd = _state_dir_fd()
+        dfd = _state_dir_fd(create=True)
         tmp = ".%s.%s.tmp" % (name, os.urandom(8).hex())
         fd = os.open(
             tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd
         )
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = None
+        return True
     except Exception:
-        pass  # state is a convenience; losing it must never break the poll
+        return False  # state is a convenience; losing it must never break the poll
     finally:
         if dfd is not None:
             if tmp is not None:
@@ -546,19 +918,48 @@ def save_json(path, data):
             os.close(dfd)
 
 
+def _load_titles_cache():
+    raw = load_json(TITLES_FILE, {})
+    if not isinstance(raw, dict):
+        return {}
+    clean = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        title = _sanitize_text(v.get("title"), MAX_TITLE_LEN)
+        if not title:
+            continue
+        clean[k] = {
+            "title": title,
+            "year": _sanitize_text(v.get("year"), MAX_YEAR_LEN),
+            "poster": _validate_poster_url(v.get("poster")),
+            "resolved": bool(v.get("resolved", True)),
+        }
+        if len(clean) >= MAX_TITLES_CACHE:
+            break
+    return clean
+
+
 def resolve_title(media_type, tmdb_id, titles):
     """Title/year/poster for one item, from cache when possible.
 
-    Cached entries are treated as permanent: a film's title, year and poster
-    path do not change, and a stale poster is a far smaller cost than a detail
-    call per pending item per minute.
+    Cached entries are treated as permanent and bounded at MAX_TITLES_CACHE:
+    a film's title, year and poster path do not change, and a stale poster is a
+    far smaller cost than a detail call per pending item per minute.
     """
     key = "%s:%s" % (media_type, tmdb_id)
-    if key in titles:
-        return titles[key]
+    cached = titles.get(key)
+    if isinstance(cached, dict) and isinstance(cached.get("title"), str) and cached["title"]:
+        return {
+            "title": _sanitize_text(cached["title"], MAX_TITLE_LEN) or ("TMDB %s" % tmdb_id),
+            "year": _sanitize_text(cached.get("year"), MAX_YEAR_LEN),
+            "poster": _validate_poster_url(cached.get("poster")),
+            "resolved": bool(cached.get("resolved", True)),
+        }
 
     rem = _remaining()
     if rem is not None and rem <= 0:
+        _disarm_alarm()
         return {"title": "TMDB %s" % tmdb_id, "year": "", "poster": "", "resolved": False}
 
     kind = "tv" if media_type == "tv" else "movie"
@@ -568,18 +969,27 @@ def resolve_title(media_type, tmdb_id, titles):
         # A detail lookup that fails or hits the poll deadline must not sink the
         # whole poll -- the request still needs approving, and the id is enough
         # to act on.
+        rem_after = _remaining()
+        if rem_after is not None and rem_after <= 0.05:
+            _disarm_alarm()
         return {"title": "TMDB %s" % tmdb_id, "year": "", "poster": "", "resolved": False}
     if not isinstance(d, dict):
         return {"title": "TMDB %s" % tmdb_id, "year": "", "poster": "", "resolved": False}
 
     date = d.get("releaseDate") or d.get("firstAirDate") or ""
-    poster = d.get("posterPath") or ""
+    raw_title = d.get("title") or d.get("name") or ""
+    title = _sanitize_text(raw_title, MAX_TITLE_LEN) or ("TMDB %s" % tmdb_id)
+    year = _sanitize_text(str(date)[:4] if isinstance(date, str) else "", MAX_YEAR_LEN)
+    poster = _safe_poster_url(d.get("posterPath"))
     entry = {
-        "title": d.get("title") or d.get("name") or ("TMDB %s" % tmdb_id),
-        "year": str(date)[:4],
-        "poster": (POSTER_BASE + poster) if isinstance(poster, str) and poster else "",
+        "title": title,
+        "year": year,
+        "poster": poster,
         "resolved": True,
     }
+    if key not in titles:
+        while len(titles) >= MAX_TITLES_CACHE:
+            titles.pop(next(iter(titles)))
     titles[key] = entry
     return entry
 
@@ -596,7 +1006,24 @@ def season_label(seasons):
                 nums.add(n)
     if not nums:
         return ""
-    return ", ".join("S%d" % n for n in sorted(nums))
+    return _sanitize_text(", ".join("S%d" % n for n in sorted(nums)), MAX_SEASONS_LEN)
+
+
+def _format_notify_body(text):
+    """Strip control chars/newlines, escape markup, and cap to MAX_NOTIFY_BODY_LEN."""
+    clean = _sanitize_text(text, MAX_NOTIFY_BODY_LEN)
+    escaped = html.escape(clean, quote=False)
+    if len(escaped) <= MAX_NOTIFY_BODY_LEN:
+        return escaped
+    out = []
+    length = 0
+    for ch in clean:
+        part = html.escape(ch, quote=False)
+        if length + len(part) > MAX_NOTIFY_BODY_LEN:
+            break
+        out.append(part)
+        length += len(part)
+    return "".join(out)
 
 
 def _send_notification(body):
@@ -604,16 +1031,17 @@ def _send_notification(body):
     if rem is not None and rem <= 0:
         return False
     timeout = NOTIFY_TIMEOUT if rem is None else min(NOTIFY_TIMEOUT, rem)
+    safe_body = _format_notify_body(body)
     try:
         subprocess.run(
-            ["notify-send", "-a", "Seerr", "-u", "normal", "Request needs approval", body],
+            ["notify-send", "-a", "Seerr", "-u", "normal", "--", "Request needs approval", safe_body],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=timeout,
             check=False,
         )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+    except (FileNotFoundError, subprocess.TimeoutExpired, PollTimeout):
         return False
     except Exception:
         pass  # a missing or broken notify-send must not break the poll
@@ -649,13 +1077,25 @@ def notify(items):
 def act(verb, req_id):
     """Approve or decline one request. Same JSON shape backend.sh always printed."""
     def out(obj, code):
+        _disarm_alarm()
         print(json.dumps(obj, separators=(",", ":")))
         sys.exit(code)
 
-    if not req_id.isdigit():
+    if verb not in ("approve", "decline"):
+        out({"ok": False, "error": "unknown command"}, 1)
+    if (
+        not isinstance(req_id, str)
+        or not req_id
+        or not req_id.isascii()
+        or not req_id.isdigit()
+        or int(req_id) <= 0
+    ):
         out({"ok": False, "error": "bad request id"}, 1)
+
+    expected_id = int(req_id)
+    _start_deadline(ACTION_DEADLINE_SEC)
     try:
-        api("/api/v1/request/%s/%s" % (req_id, verb), method="POST")
+        res = api("/api/v1/request/%d/%s" % (expected_id, verb), method="POST")
     except AuthError:
         out({"ok": False, "error": "auth failed"}, 1)
     except PollTimeout:
@@ -664,7 +1104,7 @@ def act(verb, req_id):
         out({"ok": False, "error": str(e)}, 1)
     except urllib.error.HTTPError as e:
         if e.code == 404:
-            out({"ok": False, "error": "request %s is gone" % req_id}, 1)
+            out({"ok": False, "error": "request %d is gone" % expected_id}, 1)
         out({"ok": False, "error": "http %d" % e.code}, 1)
     except urllib.error.URLError as e:
         if isinstance(e.reason, ssl.SSLError):
@@ -674,114 +1114,165 @@ def act(verb, req_id):
         out({"ok": False, "error": "tls verify failed"}, 1)
     except Exception:
         out({"ok": False, "error": "unreachable"}, 1)
-    out({"ok": True, "id": int(req_id), "action": verb}, 0)
+    finally:
+        _disarm_alarm()
+
+    if not isinstance(res, dict) or not res:
+        out({"ok": False, "error": "invalid response"}, 1)
+    if res.get("error"):
+        err_msg = _sanitize_text(str(res.get("error")), 120) or "failed"
+        out({"ok": False, "error": err_msg}, 1)
+    if "id" in res:
+        got_id = res.get("id")
+        if isinstance(got_id, bool) or not isinstance(got_id, int) or got_id != expected_id:
+            out({"ok": False, "error": "invalid response"}, 1)
+    if "status" in res:
+        got_status = res.get("status")
+        expected_status = 2 if verb == "approve" else 3
+        if (
+            isinstance(got_status, bool)
+            or not isinstance(got_status, int)
+            or got_status == 1
+            or got_status != expected_status
+        ):
+            out({"ok": False, "error": "invalid response"}, 1)
+
+    out({"ok": True, "id": expected_id, "action": verb}, 0)
 
 
 def main():
+    global _LAST_ENDPOINT
     if not URL or not API_KEY:
         die("not configured")
 
-    _start_deadline(POLL_DEADLINE_SEC)
+    _LAST_ENDPOINT = None
 
     if len(sys.argv) > 1 and sys.argv[1] in ("approve", "decline"):
         act(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "")
 
-    counts = api_or_die("/api/v1/request/count")
-    if not isinstance(counts, dict):
-        counts = {}
-    raw_pending = counts.get("pending")
+    _start_deadline(POLL_DEADLINE_SEC)
     try:
-        pending = max(0, int(raw_pending)) if raw_pending is not None and not isinstance(raw_pending, bool) else 0
-    except (TypeError, ValueError):
-        pending = 0
+        counts = api_or_die("/api/v1/request/count")
+        if not isinstance(counts, dict) or "pending" not in counts:
+            die("invalid response")
+        raw_pending = counts.get("pending")
+        if isinstance(raw_pending, bool) or not isinstance(raw_pending, int) or raw_pending < 0:
+            die("invalid response")
+        pending = raw_pending
 
-    if pending == 0:
-        # Prune so a request approved elsewhere cannot re-notify if it somehow
-        # returns to pending, and so the file tracks the queue rather than growing.
-        save_json(SEEN_FILE, [])
-        print(json.dumps({"ok": True, "pending": 0, "requests": [], "truncated": False,
-                          "endpoint": current_endpoint()}))
-        return
+        if pending == 0:
+            # Prune so a request approved elsewhere cannot re-notify if it somehow
+            # returns to pending, and so the file tracks the queue rather than growing.
+            save_json(SEEN_FILE, [])
+            _disarm_alarm()
+            print(json.dumps({"ok": True, "pending": 0, "requests": [], "truncated": False,
+                              "endpoint": current_endpoint()}))
+            return
 
-    data = api_or_die("/api/v1/request?filter=pending&sort=added&take=%d" % MAX_ITEMS)
-    raw_results = data.get("results") if isinstance(data, dict) else None
-    if not isinstance(raw_results, list):
-        raw_results = []
-    # Enforce MAX_ITEMS before processing: a server ignoring `take` must never
-    # trigger unbounded detail lookups, notifications, or UI rows.
-    over_limit = len(raw_results) > MAX_ITEMS
-    pending = max(pending, len(raw_results))
-    results = [r for r in raw_results[:MAX_ITEMS] if isinstance(r, dict)]
+        data = api_or_die("/api/v1/request?filter=pending&sort=added&take=%d" % MAX_ITEMS)
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            die("invalid response")
+        raw_results = data["results"]
+        # Enforce MAX_ITEMS before processing: a server ignoring `take` must never
+        # trigger unbounded detail lookups, notifications, or UI rows.
+        over_limit = len(raw_results) > MAX_ITEMS
+        pending = max(pending, len(raw_results))
+        results = [r for r in raw_results[:MAX_ITEMS] if isinstance(r, dict)]
 
-    titles = load_json(TITLES_FILE, {})
-    if not isinstance(titles, dict):
-        titles = {}
-    titles_before = len(titles)
-    out = []
+        safe_web_base = _validate_web_base(WEB_BASE)
+        titles = _load_titles_cache()
+        titles_dirty = False
+        out = []
 
-    for r in results:
-        media = r.get("media")
-        if not isinstance(media, dict):
-            media = {}
-        tmdb_id = media.get("tmdbId")
-        media_type = media.get("mediaType") or r.get("type") or "movie"
-        if not isinstance(media_type, str):
-            media_type = "movie"
-        by = r.get("requestedBy")
-        if not isinstance(by, dict):
-            by = {}
+        for r in results:
+            raw_id = r.get("id")
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id <= 0:
+                continue
 
-        try:
-            tmdb_num = int(tmdb_id) if tmdb_id is not None and not isinstance(tmdb_id, bool) else 0
-        except (TypeError, ValueError):
-            tmdb_num = 0
+            media = r.get("media")
+            if not isinstance(media, dict):
+                media = {}
+            tmdb_id = media.get("tmdbId")
+            raw_type = media.get("mediaType") or r.get("type") or "movie"
+            media_type = "tv" if raw_type == "tv" else "movie"
+            by = r.get("requestedBy")
+            if not isinstance(by, dict):
+                by = {}
 
-        if tmdb_num > 0:
-            info = resolve_title(media_type, tmdb_num, titles)
-            web = "%s/%s/%d" % (WEB_BASE, "tv" if media_type == "tv" else "movie", tmdb_num)
+            try:
+                tmdb_num = int(tmdb_id) if tmdb_id is not None and not isinstance(tmdb_id, bool) else 0
+            except (TypeError, ValueError):
+                tmdb_num = 0
+
+            if tmdb_num > 0:
+                key = "%s:%s" % (media_type, tmdb_num)
+                had_key = key in titles
+                info = resolve_title(media_type, tmdb_num, titles)
+                if not had_key and key in titles:
+                    titles_dirty = True
+                web = "%s/%s/%d" % (safe_web_base, media_type, tmdb_num) if safe_web_base else ""
+            else:
+                info = {"title": "Unknown item", "year": "", "poster": "", "resolved": False}
+                web = "%s/requests" % safe_web_base if safe_web_base else ""
+
+            requester = _sanitize_text(
+                by.get("displayName") or by.get("username") or "", MAX_REQUESTER_LEN
+            ) or "someone"
+            created_at = _sanitize_text(r.get("createdAt") or "", MAX_CREATED_AT_LEN)
+
+            out.append({
+                "id": raw_id,
+                "type": media_type,
+                "title": _sanitize_text(info["title"], MAX_TITLE_LEN) or ("Request #%d" % raw_id),
+                "year": _sanitize_text(info["year"], MAX_YEAR_LEN),
+                "poster": _validate_poster_url(info["poster"]),
+                "seasons": season_label(r.get("seasons")),
+                "requested_by": requester,
+                "created_at": created_at,
+                "web_url": web,
+            })
+
+        if titles_dirty:
+            save_json(TITLES_FILE, titles)
+
+        ids = [o["id"] for o in out]
+        seen_raw = load_json(SEEN_FILE, None)
+
+        if seen_raw is None:
+            # First run: adopt the existing backlog silently. Toasting a queue that
+            # has been sitting there for days is noise, not news.
+            save_json(SEEN_FILE, ids)
         else:
-            info = {"title": "Unknown item", "year": "", "poster": "", "resolved": False}
-            web = "%s/requests" % WEB_BASE
+            if isinstance(seen_raw, list):
+                seen = {x for x in seen_raw if isinstance(x, int) and not isinstance(x, bool)}
+            else:
+                seen = set()
+            fresh = [o for o in out if o["id"] not in seen]
+            # The seen-set is always updated, even with notifications off, so turning
+            # them on later announces what arrives next -- not the whole backlog.
+            save_json(SEEN_FILE, ids)
+            if fresh and NOTIFY:
+                notify(fresh)
 
-        out.append({
-            "id": r.get("id"),
-            "type": media_type,
-            "title": info["title"],
-            "year": info["year"],
-            "poster": info["poster"],
-            "seasons": season_label(r.get("seasons")),
-            "requested_by": by.get("displayName") or by.get("username") or "someone",
-            "created_at": r.get("createdAt") or "",
-            "web_url": web,
-        })
-
-    if len(titles) != titles_before:
-        save_json(TITLES_FILE, titles)
-
-    ids = [o["id"] for o in out]
-    seen_raw = load_json(SEEN_FILE, None)
-
-    if seen_raw is None:
-        # First run: adopt the existing backlog silently. Toasting a queue that
-        # has been sitting there for days is noise, not news.
-        save_json(SEEN_FILE, ids)
-    else:
-        seen = set(seen_raw) if isinstance(seen_raw, list) else set()
-        fresh = [o for o in out if o["id"] not in seen]
-        # The seen-set is always updated, even with notifications off, so turning
-        # them on later announces what arrives next -- not the whole backlog.
-        save_json(SEEN_FILE, ids)
-        if fresh and NOTIFY:
-            notify(fresh)
-
-    print(json.dumps({
-        "ok": True,
-        "pending": pending,
-        "requests": out,
-        "truncated": pending > len(out) or over_limit,
-        "endpoint": current_endpoint(),
-    }))
+        _disarm_alarm()
+        print(json.dumps({
+            "ok": True,
+            "pending": pending,
+            "requests": out,
+            "truncated": pending > len(out) or over_limit,
+            "endpoint": current_endpoint(),
+        }))
+    except PollTimeout:
+        die("poll timed out")
+    finally:
+        _disarm_alarm()
 
 
 if __name__ == "__main__":
+    if os.environ.get("SEERR_MANAGED_TIMEOUT") != "1" and hasattr(signal, "SIGTERM"):
+        def _on_sigterm(_signum, _frame):
+            _disarm_alarm()
+            print(json.dumps({"ok": False, "error": "timed out", "pending": 0, "requests": []}, separators=(",", ":")))
+            sys.exit(124)
+        signal.signal(signal.SIGTERM, _on_sigterm)
     main()

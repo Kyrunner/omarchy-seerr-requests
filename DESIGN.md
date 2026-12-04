@@ -22,7 +22,11 @@ SSH; the widget can only be checked by eye on the owner's screen.
 
 ```
 manifest.json     bar-widget declaration + settings schema
-backend.sh        the ONLY thing that talks to Seerr
+backend.sh        config validation + 18s timeout wrapper around poll.py
+poll.py           all Seerr HTTP/HTTPS I/O, state caching, actions, and toasts
+SeerrService.qml  process lifecycle, watchdogs, defensive sanitization, state
+Readiness.qml     thin timer shell around Readiness.js
+Readiness.js      grace-window and retry-cadence state machine
 Panel.qml         bar item + popup
 README.md         setup and behavior
 ```
@@ -45,30 +49,38 @@ endpoints require verified HTTPS (TLS 1.2+ with CA chain and hostname
 verification); plain `http://` is permitted only for loopback (`127.0.0.0/8`,
 `::1`), enforced on the socket before `X-Api-Key` is written so automatic LAN
 re-probing can never leak the API key to a different device sharing a private IP
-on another network. `web_base` is only used to build
-browser links, so a click lands somewhere reachable away from home instead of a
-LAN address. Falls back to `url` when unset — same split as the Jellyfin plugin.
+on another network. Environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored
+and proxied requests are refused, and configured URLs reject userinfo, query,
+fragment, control characters, and out-of-range ports. `web_base` is only used to
+build browser links (validated as `https://` or loopback `http://`), so a click
+lands somewhere reachable away from home instead of a LAN address. Falls back to
+`url` when unset — same split as the Jellyfin plugin.
 
 `public_url` is the API fallback, same design as the NZBGet and Navidrome
 plugins: LAN first with a short timeout, public only on failure, the choice
 remembered in `~/.local/state/omarchy-seerr/endpoint.json` for 10 minutes so a
-poll away from home does not pay the LAN timeout every minute. It defaults to
-`web_base` because the public web UI is the same Seerr and serves the API too.
-Approve/decline moved from curl in `backend.sh` into `poll.py` so an action
-takes the same road as the poll that showed the request. Auth failures never
-fail over — retrying a bad key against the public edge is how you get banned by
-your own rate limiter.
+poll away from home does not pay the LAN timeout every minute. Failover is a
+single bounded iterative pass of at most one attempt per unique endpoint
+(`[public, lan]` when sticky-public is valid, else `[lan, public]`), so an
+unwritable `endpoint.json` can never trigger recursion or misreport `endpoint`.
+It defaults to `web_base` because the public web UI is the same Seerr and serves
+the API too. Approve/decline runs in `poll.py` so an action takes the same road
+as the poll that showed the request. Auth failures never fail over — retrying a
+bad key against the public edge is how you get banned by your own rate limiter.
 
 Auth is the `X-Api-Key` header, not Jellyfin's `MediaBrowser Token=` scheme.
 
-`backend.sh` reads the three fields one per line and guards each on its own.
-That is deliberate, and the reason is a bug this plugin shipped: a space-separated
-`read -r URL API_KEY WEB_BASE` collapses whitespace runs, so a config with no
-`api_key` shifted `web_base` into its place, passed the non-empty check, and sent
-a URL as the credential. The server answered 401 and the widget said **auth
-failed** — pointing at a credential problem that did not exist while the real
-fault, a malformed config, went unnamed. Misreporting a fault is worse than
-reporting none: it sends the reader somewhere there is nothing to find.
+`backend.sh` verifies that the config path is a readable regular file (rejecting
+FIFOs and directories), validates that the four fields (`url`, `api_key`,
+`web_base`, `public_url`) are strings (or `null` for optional fields) with no
+`\r`, `\n`, or `\x00`, reads the four fields one per line, and guards each on its
+own. That is deliberate, and the reason is a bug this plugin shipped: a
+space-separated `read -r URL API_KEY WEB_BASE` collapses whitespace runs, so a
+config with no `api_key` shifted `web_base` into its place, passed the non-empty
+check, and sent a URL as the credential. The server answered 401 and the widget
+said **auth failed** — pointing at a credential problem that did not exist while
+the real fault, a malformed config, went unnamed. Misreporting a fault is worse
+than reporting none: it sends the reader somewhere there is nothing to find.
 `bash backend-config.test.sh` covers the parse table against a stub server,
 including proving that the key on the wire is the key in the file.
 
@@ -86,7 +98,11 @@ markup-looking string as rich text. `bash plain-text.test.sh` enforces it.
 
 That is the whole badge. It runs on the interval timer (default 60s) and is one
 small request. The expensive path — the full pending list plus per-title
-resolution — runs only when `pending > 0` or the popup is open.
+resolution — runs only when `pending > 0`; when `pending == 0`, `poll.py` prunes
+`seen.json` and returns immediately without fetching `/api/v1/request`. Both
+`/api/v1/request/count` (dict with non-negative integer `pending`) and
+`/api/v1/request` (dict with list `results`) are validated strictly so malformed
+responses fail as `invalid response` instead of looking like an empty queue.
 
 ### The N+1, and why it is bounded
 
@@ -103,25 +119,35 @@ Titles and posters need a follow-up `GET /api/v1/movie/{tmdbId}` or
 database — 2 today, and a queue large enough to matter is a queue you would have
 already cleared.
 
-`backend.sh` caches resolved titles by tmdbId in
-`~/.local/state/omarchy-seerr/titles.json`, so a request sitting pending for a
-day is resolved once rather than 1,440 times. Cache entries are immutable
-(a film's title and year do not change) and keyed `<mediaType>:<tmdbId>`.
+`poll.py` caches resolved titles by tmdbId in
+`~/.local/state/omarchy-seerr/titles.json` (capped at 500 entries, with cached
+entries validated on load), so a request sitting pending for a day is resolved
+once rather than 1,440 times. Cache entries are immutable (a film's title and
+year do not change) and keyed `<mediaType>:<tmdbId>`. Poster paths are validated
+against `/[A-Za-z0-9_.-]{1,128}` (no `..`), and emitted text fields are
+sanitized and length-capped in both `poll.py` and `SeerrService.qml`.
 
-Both the requested page size (`MAX_ITEMS = 50`) and a whole-poll monotonic
-deadline (`POLL_DEADLINE_SEC = 15.0`) are enforced client-side: `poll.py`
-slices `results` to `MAX_ITEMS` before making any detail lookup or notification,
-bounds every socket read and `notify-send` call to the remaining deadline
-(falling back to cached or `TMDB <id>` entries if detail lookups exhaust the
-budget), and `SeerrService.qml` enforces the same 50-item cap on rendered UI
-rows plus a 20s watchdog timer that terminates a stalled poll worker.
+Both the requested page size (`MAX_ITEMS = 50`) and whole-operation monotonic
+deadlines (`POLL_DEADLINE_SEC = 14.0`, `ACTION_DEADLINE_SEC = 12.0`, backed by
+OS `SIGALRM`) are enforced client-side: `poll.py` slices `results` to
+`MAX_ITEMS` before making any detail lookup or notification, enforces the single
+monotonic deadline across DNS resolution, TCP connect, TLS handshake, request
+send, response headers, response body, and `notify-send` (falling back to cached
+or `TMDB <id>` entries if detail lookups exhaust the budget), `backend.sh` wraps
+`poll.py` in `timeout --foreground -k 2 18` (emitting clean timeout JSON on exit
+124/137 or `SIGTERM`), and `SeerrService.qml` enforces the same 50-item cap on
+rendered UI rows plus 20s `pollWatchdog` and `actionWatchdog` timers (with
+`onExited` fallbacks and `refreshQueued` so a poll that finishes mid-action
+immediately runs a fresh refresh).
 
 ## Notifications
 
-New pending request IDs fire `notify-send` (capped at 5 per poll, collapsing
-any overflow into a single summary toast, and bounded by the poll deadline):
+New pending request IDs fire `notify-send -a Seerr -u normal -- "Request needs approval" <body>`
+(capped at 5 per poll, collapsing any overflow into a single summary toast,
+bounded by the poll deadline, with control characters stripped, `<`/`>`/`&`
+escaped, and body capped at 300 characters):
 
-> **Seerr request** — user requested *Night of the Living Dead* (1968)
+> **Request needs approval** — user requested Night of the Living Dead (1968)
 
 Seen IDs persist to `~/.local/state/omarchy-seerr/seen.json`. Without that, every
 shell restart re-toasts every pending request — the behavior that gets a plugin
@@ -189,9 +215,19 @@ the `Color` singleton instead.
 ## Approve / decline
 
 `backend.sh approve <id>` and `backend.sh decline <id>` POST to
-`/api/v1/request/<id>/approve|decline`, then the panel re-polls.
+`/api/v1/request/<id>/approve|decline` inside `ACTION_DEADLINE_SEC = 12.0`
+(wrapped by `backend.sh`'s 18s `timeout` and `SeerrService.qml`'s 20s
+`actionWatchdog`), then the panel re-polls (queueing the refresh if a poll is
+already in flight).
 
-The row shows a spinner during the call and surfaces the error inline on
+`poll.py` requires a positive ASCII decimal request ID and verifies the POST
+response is a non-empty JSON object with no `error`, matching `id` when present,
+and status `2` (approve) / `3` (decline) rather than `1` when present. If the
+20s `actionWatchdog` fires in QML, it marks the row timed out, clears `busyId`,
+stops the worker, and refreshes anyway because the server may have applied the
+action before the reply stalled.
+
+The row shows working state during the call and surfaces the error inline on
 failure. It does not optimistically remove the row — an approve that silently
 failed is worse than a slow one, because the requester is left waiting on a
 queue you believe you cleared.

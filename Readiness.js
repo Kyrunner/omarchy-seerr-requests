@@ -19,10 +19,10 @@
 // manufacture a fault, backward steps cannot hide one.
 
 // A poll against a slow or unreachable host blocks up to the backend's
-// whole-poll deadline (15s) or the QML watchdog (20s) before it reports
-// failure, so the real gap between two failures is the scheduled delay plus
-// that, plus process spawn overhead. Anything past this is a clock step or a
-// suspend, not a slow poll.
+// whole-poll deadline (14s in poll.py, 18s in backend.sh) or the QML watchdog
+// (20s) before it reports failure, so the real gap between two failures is the
+// scheduled delay plus that, plus process spawn overhead. Anything past this
+// is a clock step or a suspend, not a slow poll.
 var MAX_POLL_OVERRUN_MS = 25000
 
 function initialState() {
