@@ -18,6 +18,7 @@ import re
 import signal
 import socket
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -1686,8 +1687,9 @@ class HardeningTests(unittest.TestCase):
         finally:
             poll._read_json_at = orig_read
 
-        # 2. Final preference read inside _DbusNotifier.send must propagate SIGTERM
-        #    cancellation (and PollTimeout) and NEVER call _sendall with private details.
+        # 2. Final preference read inside _DbusNotifier.send (under _NotifySendGuard)
+        #    must propagate SIGTERM cancellation (and PollTimeout), release LOCK_SH,
+        #    and NEVER call _sendall with private details.
         for exc_kind in ("sigterm", "timeout"):
             poll._notify_aborted = False
             tok = poll._stage_notify_payload(sess, 2, ["alice requested Private Movie (2026)"])
@@ -1697,22 +1699,23 @@ class HardeningTests(unittest.TestCase):
             old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + sock_path
             read_calls = {"n": 0}
-            orig_load_strict = poll._load_json_strict
+            orig_read_at = poll._read_json_at
+            cancel_basename = os.path.basename(poll.NOTIFY_CANCEL_FILE)
 
-            def _inject_on_final_read(path):
-                if path == poll.NOTIFY_CANCEL_FILE:
+            def _inject_on_final_read(dfd, name):
+                if name == cancel_basename:
                     read_calls["n"] += 1
                     # dispatch_notify reads cancel state before claim, after claim,
                     # before connect, before send loop entry, before per-msg check,
-                    # on send entry, and right before _sendall (7th read).
+                    # on send entry, and inside _NotifySendGuard right before _sendall (7th read).
                     if read_calls["n"] == 7:
                         if exc_kind == "sigterm":
                             os.kill(os.getpid(), signal.SIGTERM)
                         else:
                             raise poll.PollTimeout("poll timed out")
-                return orig_load_strict(path)
+                return orig_read_at(dfd, name)
 
-            poll._load_json_strict = _inject_on_final_read
+            poll._read_json_at = _inject_on_final_read
             buf = io.StringIO()
             try:
                 with contextlib.redirect_stdout(buf):
@@ -1721,7 +1724,7 @@ class HardeningTests(unittest.TestCase):
                     except SystemExit as e:
                         exit_code = e.code
             finally:
-                poll._load_json_strict = orig_load_strict
+                poll._read_json_at = orig_read_at
                 if old_dbus is None:
                     os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
                 else:
@@ -1735,6 +1738,13 @@ class HardeningTests(unittest.TestCase):
             parsed = json.loads(buf.getvalue().strip())
             self.assertEqual(parsed["sent"], 0, exc_kind)
             self.assertTrue(parsed["cancelled"], exc_kind)
+            # Lock must be cleanly released on unwind.
+            check_lfd = os.open(os.path.join(sdir, poll.NOTIFY_CANCEL_LOCK), os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(check_lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(check_lfd, fcntl.LOCK_UN)
+            finally:
+                os.close(check_lfd)
 
         # 3. _is_notify_cancelled fails CLOSED on corrupt, malformed, symlinked, or unsafe state.
         poll._notify_aborted = False
@@ -1858,7 +1868,8 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(winners[0]["token"], tok_race)
         self.assertEqual(winners[0]["session"], sess_a)
         self.assertEqual(winners[0]["epoch"], 0)
-        self.assertEqual(os.listdir(sdir), [])
+        self.assertEqual([n for n in os.listdir(sdir) if n != poll.NOTIFY_CANCEL_LOCK], [])
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(sdir, poll.NOTIFY_CANCEL_LOCK)).st_mode), 0o600)
 
         # 2. End-to-end concurrent dispatch-notify subprocesses: only ONE delivers over D-Bus.
         tok_proc = poll._stage_notify_payload(sess_a, 1, ["carol requested Concurrent Film (2026)"])
@@ -1889,7 +1900,7 @@ class HardeningTests(unittest.TestCase):
         dtc.join(timeout=2)
         self.assertEqual(sum(r["sent"] for r in results), 1)
         self.assertEqual(len(rec_c), 1)
-        self.assertEqual(os.listdir(sdir), [])
+        self.assertEqual([n for n in os.listdir(sdir) if n != poll.NOTIFY_CANCEL_LOCK], [])
 
         # 3. Session + epoch binding & multi-worker isolation:
         #    Stage three deliveries simultaneously across two sessions and epochs.
@@ -2346,6 +2357,291 @@ class HardeningTests(unittest.TestCase):
             dte.join(timeout=2)
             srv_env.shutdown()
             srv_env.server_close()
+
+    def test_dispatch_holds_cancel_lock_across_check_and_dbus_send(self):
+        sess = "dddddddddddddddddddddddddddddddd"
+
+        # 1. Exact check-to-send race on a fresh state dir (even when .notify_cancel.lock
+        #    did not exist beforehand): dispatch-notify creates and holds LOCK_SH across
+        #    the final opt-out check AND the D-Bus Notify send/reply, so a concurrent
+        #    cancel-notify helper blocks on LOCK_EX and CANNOT record opt-out until
+        #    the in-flight notification has finished (and any further notifications in
+        #    a multi-toast burst are then blocked).
+        sdir = self._mkdir700("send_guard_race", "omarchy-seerr")
+        self._set_state_dir(sdir)
+        base_env = dict(
+            os.environ,
+            XDG_STATE_HOME=os.path.dirname(sdir),
+            OMARCHY_SEERR_CONFIG="/no/such/cfg.json",
+        )
+        tok = poll._stage_notify_payload(
+            sess,
+            0,
+            [
+                "alice requested Private Film 1 (2026)",
+                "bob requested Private Film 2 (2026)",
+                "carol requested Private Film 3 (2026)",
+            ],
+        )
+        self.assertRegex(tok, r"^[0-9a-f]{32}$")
+        lock_path = os.path.join(sdir, poll.NOTIFY_CANCEL_LOCK)
+        # Remove the lockfile to prove dispatch-notify creates it itself before locking.
+        os.unlink(lock_path)
+        self.assertFalse(os.path.exists(lock_path))
+
+        sock_p = os.path.join(self.tmp.name, "dbus_send_guard.sock")
+        ds, dt, rec, _ = self._start_fake_dbus(sock_p)
+        old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + sock_p
+        orig_sendall = poll._DbusNotifier._sendall
+        cancel_proc = {"p": None}
+        lock_verified = {"held": False, "cancel_blocked": False, "marker_absent_mid_send": False}
+
+        def _hooked_sendall(notifier_self, data, call_deadline):
+            if b"org.freedesktop.Notifications" in data and cancel_proc["p"] is None:
+                # Lockfile MUST exist (mode 0600) and be held under LOCK_SH right now.
+                st = os.lstat(lock_path)
+                self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+                probe_fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+                try:
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        lock_verified["held"] = True
+                    else:
+                        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                        raise AssertionError("LOCK_SH was not held across _sendall")
+                finally:
+                    os.close(probe_fd)
+
+                # Launch a real separate cancel-notify helper AFTER the final check
+                # and BEFORE the Notify bytes leave the socket.
+                p_c = subprocess.Popen(
+                    [os.path.join(PLUGIN_DIR, "backend.sh"), "cancel-notify", sess, "0"],
+                    env=base_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                cancel_proc["p"] = p_c
+                time.sleep(0.15)
+                # cancel-notify MUST still be blocked waiting on LOCK_EX and must NOT
+                # have persisted notify_cancel.json while _sendall is in progress.
+                lock_verified["cancel_blocked"] = p_c.poll() is None
+                lock_verified["marker_absent_mid_send"] = not os.path.exists(poll.NOTIFY_CANCEL_FILE)
+            return orig_sendall(notifier_self, data, call_deadline)
+
+        # Ensure cancel-notify has completed its LOCK_EX write right after toast #1
+        # releases LOCK_SH before toast #2 enters its check, so burst cancellation is deterministic.
+        orig_read_reply = poll._DbusNotifier._read_reply
+        notify_replies = {"n": 0}
+
+        def _hooked_read_reply(notifier_self, expected_serial, call_deadline):
+            res = orig_read_reply(notifier_self, expected_serial, call_deadline)
+            if cancel_proc["p"] is not None:
+                notify_replies["n"] += 1
+            return res
+
+        orig_send = poll._DbusNotifier.send
+
+        def _hooked_send(notifier_self, body, should_continue=None, send_guard=None):
+            res = orig_send(notifier_self, body, should_continue=should_continue, send_guard=send_guard)
+            if cancel_proc["p"] is not None and notify_replies["n"] == 1:
+                out_c, err_c = cancel_proc["p"].communicate(timeout=10)
+                self.assertEqual(cancel_proc["p"].returncode, 0, err_c)
+                self.assertTrue(json.loads(out_c.strip())["ok"])
+            return res
+
+        poll._notify_aborted = False
+        poll._DbusNotifier._sendall = _hooked_sendall
+        poll._DbusNotifier._read_reply = _hooked_read_reply
+        poll._DbusNotifier.send = _hooked_send
+        buf = io.StringIO()
+        exit_code = None
+        try:
+            with contextlib.redirect_stdout(buf):
+                try:
+                    poll.dispatch_notify(tok, sess, "0")
+                except SystemExit as e:
+                    exit_code = e.code
+        finally:
+            poll._DbusNotifier._sendall = orig_sendall
+            poll._DbusNotifier._read_reply = orig_read_reply
+            poll._DbusNotifier.send = orig_send
+            if cancel_proc["p"] is not None and cancel_proc["p"].poll() is None:
+                cancel_proc["p"].kill()
+                cancel_proc["p"].wait(timeout=2)
+            if old_dbus is None:
+                os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            else:
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = old_dbus
+            ds.close()
+            dt.join(timeout=2)
+
+        self.assertTrue(lock_verified["held"], "LOCK_SH must be held during D-Bus Notify _sendall")
+        self.assertTrue(lock_verified["cancel_blocked"], "cancel-notify must block while Notify send holds LOCK_SH")
+        self.assertTrue(lock_verified["marker_absent_mid_send"], "opt-out marker must not be recorded mid-send")
+        self.assertEqual(exit_code, 0)
+        disp_res = json.loads(buf.getvalue().strip())
+        self.assertEqual(disp_res["sent"], 1)
+        self.assertTrue(disp_res["cancelled"])
+        self.assertEqual([m["body"] for m in rec], ["alice requested Private Film 1 (2026)"])
+
+        # 2. If cancel-notify wins LOCK_EX right before _NotifySendGuard acquires LOCK_SH
+        #    (after D-Bus connect already succeeded), dispatch-notify waits for LOCK_SH,
+        #    observes the opt-out marker, and sends ZERO notifications.
+        sdir2 = self._mkdir700("send_guard_writer_first", "omarchy-seerr")
+        self._set_state_dir(sdir2)
+        tok2 = poll._stage_notify_payload(sess, 1, ["dave requested Secret Film (2026)"])
+        self.assertRegex(tok2, r"^[0-9a-f]{32}$")
+        lock_path2 = os.path.join(sdir2, poll.NOTIFY_CANCEL_LOCK)
+        sock_p2 = os.path.join(self.tmp.name, "dbus_writer_first.sock")
+        ds2, dt2, rec2, _ = self._start_fake_dbus(sock_p2)
+        old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + sock_p2
+        orig_guard_enter = poll._NotifySendGuard.__enter__
+        writer_thread = {"t": None}
+
+        def _race_writer_before_guard(guard_self):
+            if writer_thread["t"] is None:
+                wfd = os.open(lock_path2, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                fcntl.flock(wfd, fcntl.LOCK_EX)
+
+                def _write_and_release():
+                    try:
+                        time.sleep(0.1)
+                        marker_data = {"session": sess, "epoch": 1, "sessions": {sess: 1}}
+                        tmp_f = poll.NOTIFY_CANCEL_FILE + ".race.tmp"
+                        with open(tmp_f, "w") as f:
+                            json.dump(marker_data, f)
+                        os.replace(tmp_f, poll.NOTIFY_CANCEL_FILE)
+                    finally:
+                        fcntl.flock(wfd, fcntl.LOCK_UN)
+                        os.close(wfd)
+
+                wt = threading.Thread(target=_write_and_release)
+                wt.start()
+                writer_thread["t"] = wt
+            return orig_guard_enter(guard_self)
+
+        poll._notify_aborted = False
+        poll._NotifySendGuard.__enter__ = _race_writer_before_guard
+        buf2 = io.StringIO()
+        exit_code2 = None
+        try:
+            with contextlib.redirect_stdout(buf2):
+                try:
+                    poll.dispatch_notify(tok2, sess, "1")
+                except SystemExit as e:
+                    exit_code2 = e.code
+        finally:
+            poll._NotifySendGuard.__enter__ = orig_guard_enter
+            if writer_thread["t"] is not None:
+                writer_thread["t"].join(timeout=5)
+            if old_dbus is None:
+                os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            else:
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = old_dbus
+            ds2.close()
+            dt2.join(timeout=2)
+
+        self.assertEqual(exit_code2, 0)
+        disp_res2 = json.loads(buf2.getvalue().strip())
+        self.assertEqual(disp_res2["sent"], 0)
+        self.assertTrue(disp_res2["cancelled"])
+        self.assertEqual(rec2, [], "private details must NEVER be sent when cancel-notify wins LOCK_EX first")
+
+        # 3. Fail closed if .notify_cancel.lock is replaced with a symlink or STATE_DIR
+        #    becomes read-only without a lockfile right before _NotifySendGuard enters.
+        for bad_mode in ("lock_symlink", "ro_dir_no_lock"):
+            sdir3 = self._mkdir700("send_guard_%s" % bad_mode, "omarchy-seerr")
+            self._set_state_dir(sdir3)
+            tok3 = poll._stage_notify_payload(sess, 2, ["eve requested FailClosed Film (2026)"])
+            self.assertRegex(tok3, r"^[0-9a-f]{32}$")
+            lock_path3 = os.path.join(sdir3, poll.NOTIFY_CANCEL_LOCK)
+            sock_p3 = os.path.join(self.tmp.name, "dbus_fc_%s.sock" % bad_mode)
+            ds3, dt3, rec3, _ = self._start_fake_dbus(sock_p3)
+            old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+            os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + sock_p3
+            orig_claim3 = poll._claim_staged_notify
+            victim3 = os.path.join(self.tmp.name, "guard_victim_%s" % bad_mode)
+            with open(victim3, "w") as f:
+                f.write("untouched")
+
+            def _tamper_after_claim(token, session, epoch):
+                claimed = orig_claim3(token, session, epoch)
+                if os.path.exists(lock_path3):
+                    os.unlink(lock_path3)
+                if bad_mode == "lock_symlink":
+                    os.symlink(victim3, lock_path3)
+                else:
+                    os.chmod(sdir3, 0o500)
+                return claimed
+
+            poll._notify_aborted = False
+            poll._claim_staged_notify = _tamper_after_claim
+            buf3 = io.StringIO()
+            exit_code3 = None
+            try:
+                with contextlib.redirect_stdout(buf3):
+                    try:
+                        poll.dispatch_notify(tok3, sess, "2")
+                    except SystemExit as e:
+                        exit_code3 = e.code
+            finally:
+                poll._claim_staged_notify = orig_claim3
+                os.chmod(sdir3, 0o700)
+                if old_dbus is None:
+                    os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                else:
+                    os.environ["DBUS_SESSION_BUS_ADDRESS"] = old_dbus
+                ds3.close()
+                dt3.join(timeout=2)
+
+            self.assertEqual(exit_code3, 0, bad_mode)
+            disp_res3 = json.loads(buf3.getvalue().strip())
+            self.assertEqual(disp_res3["sent"], 0, bad_mode)
+            self.assertTrue(disp_res3["cancelled"], bad_mode)
+            self.assertEqual(rec3, [], bad_mode)
+            with open(victim3) as f:
+                self.assertEqual(f.read(), "untouched", bad_mode)
+
+        # 4. _stage_notify_payload holds LOCK_SH across check + write, so a concurrent
+        #    LOCK_EX opt-out prevents the staged file from ever being written to disk.
+        sdir4 = self._mkdir700("stage_guard_race", "omarchy-seerr")
+        self._set_state_dir(sdir4)
+        lock_path4 = os.path.join(sdir4, poll.NOTIFY_CANCEL_LOCK)
+        lfd4 = os.open(lock_path4, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(lfd4, fcntl.LOCK_EX)
+            stage_out = []
+            stage_started = threading.Event()
+
+            def _stage_worker():
+                stage_started.set()
+                stage_out.append(poll._stage_notify_payload(sess, 3, ["frank requested Staged Film (2026)"]))
+
+            st_thr = threading.Thread(target=_stage_worker)
+            st_thr.start()
+            stage_started.wait(timeout=2)
+            time.sleep(0.08)
+            self.assertEqual(stage_out, [], "_stage_notify_payload must wait while LOCK_EX writer holds lock")
+
+            tmp4 = poll.NOTIFY_CANCEL_FILE + ".stage.tmp"
+            with open(tmp4, "w") as f:
+                json.dump({"session": sess, "epoch": 3, "sessions": {sess: 3}}, f)
+            os.replace(tmp4, poll.NOTIFY_CANCEL_FILE)
+            fcntl.flock(lfd4, fcntl.LOCK_UN)
+            st_thr.join(timeout=5)
+            self.assertEqual(stage_out, [""])
+            staged_left = [n for n in os.listdir(sdir4) if n.startswith("pending_notify.")]
+            self.assertEqual(staged_left, [])
+        finally:
+            try:
+                fcntl.flock(lfd4, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lfd4)
 
     def test_web_base_poster_fields_titles_cap_and_seen_hardening(self):
         # _validate_web_base unit checks (https:// only; plain HTTP rejected even on loopback)

@@ -1176,7 +1176,40 @@ def _open_cancel_lock(dfd, create):
 
 
 def _flock_with_deadline(lfd, op, check_abort=False):
-    """Acquire fcntl.flock(op) with polling bounded by _remaining() and optional abort check."""
+    """Acquire fcntl.flock(op) bounded by _remaining() and optional abort check."""
+    if check_abort and _notify_aborted:
+        raise NotifyCancelled("cancelled")
+    rem = _remaining()
+    if rem is not None and rem <= 0:
+        raise PollTimeout("poll timed out")
+    try:
+        fcntl.flock(lfd, op | fcntl.LOCK_NB)
+        return
+    except BlockingIOError:
+        pass
+
+    # When running on the main thread with our SIGALRM deadline armed, block
+    # directly in the kernel so waiters wake immediately on LOCK_UN while still
+    # interrupting immediately on SIGALRM (PollTimeout) or SIGTERM (NotifyCancelled).
+    if (
+        rem is not None
+        and threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "getitimer")
+        and hasattr(signal, "SIGALRM")
+        and signal.getsignal(signal.SIGALRM) is _on_alarm
+        and signal.getitimer(signal.ITIMER_REAL)[0] > 0
+    ):
+        if check_abort and _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        fcntl.flock(lfd, op)
+        if check_abort and _notify_aborted:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            raise NotifyCancelled("cancelled")
+        return
+
     delay = 0.002
     while True:
         if check_abort and _notify_aborted:
@@ -1227,6 +1260,35 @@ def _parse_cancel_state(data):
     return sessions
 
 
+def _is_notify_cancelled_at(dfd, session, epoch):
+    """Check opt-out marker inside verified dfd (caller holds .notify_cancel.lock)."""
+    if _notify_aborted:
+        raise NotifyCancelled("cancelled")
+    if session is None or epoch is None:
+        return True
+    try:
+        data = _read_json_at(dfd, os.path.basename(NOTIFY_CANCEL_FILE))
+    except FileNotFoundError:
+        if _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        return False
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
+        # Unreadable, symlinked, unsafe, or corrupted opt-out state: fail closed
+        # so private request details are never sent when preference cannot be verified.
+        if _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        return True
+    if _notify_aborted:
+        raise NotifyCancelled("cancelled")
+    sessions = _parse_cancel_state(data)
+    if sessions is None:
+        return True
+    saved_epoch = sessions.get(session)
+    return saved_epoch is not None and saved_epoch >= epoch
+
+
 def _is_notify_cancelled(session, epoch):
     """True when opted out at or past (session, epoch), or if opt-out state cannot be verified."""
     if _notify_aborted:
@@ -1250,11 +1312,7 @@ def _is_notify_cancelled(session, epoch):
         if lfd is not None:
             _flock_with_deadline(lfd, fcntl.LOCK_SH, check_abort=True)
             locked = True
-        data = _load_json_strict(NOTIFY_CANCEL_FILE)
-    except FileNotFoundError:
-        if _notify_aborted:
-            raise NotifyCancelled("cancelled")
-        return False
+        return _is_notify_cancelled_at(dfd, session, epoch)
     except (NotifyCancelled, PollTimeout):
         raise
     except Exception:
@@ -1279,13 +1337,87 @@ def _is_notify_cancelled(session, epoch):
                 os.close(dfd)
             except OSError:
                 pass
-    if _notify_aborted:
-        raise NotifyCancelled("cancelled")
-    sessions = _parse_cancel_state(data)
-    if sessions is None:
-        return True
-    saved_epoch = sessions.get(session)
-    return saved_epoch is not None and saved_epoch >= epoch
+
+
+class _NotifySendGuard:
+    """Hold LOCK_SH on .notify_cancel.lock across the final opt-out check and D-Bus send.
+
+    Prevents a concurrent cancel-notify helper (LOCK_EX) from recording opt-out
+    after the last preference check while dispatch-notify still writes private
+    request details to the session D-Bus socket. Fails closed if the state
+    directory, lockfile, or opt-out marker cannot be verified.
+    """
+
+    def __init__(self, session, epoch, on_blocked=None):
+        self.session = session
+        self.epoch = epoch
+        self.on_blocked = on_blocked
+        self.dfd = None
+        self.lfd = None
+        self.locked = False
+
+    def _release(self):
+        lfd = self.lfd
+        locked = self.locked
+        dfd = self.dfd
+        self.lfd = None
+        self.locked = False
+        self.dfd = None
+        try:
+            if lfd is not None:
+                try:
+                    if locked:
+                        try:
+                            fcntl.flock(lfd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                finally:
+                    try:
+                        os.close(lfd)
+                    except OSError:
+                        pass
+        finally:
+            if dfd is not None:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+
+    def __enter__(self):
+        if _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        if self.session is None or self.epoch is None:
+            if self.on_blocked is not None:
+                self.on_blocked()
+            return False
+        try:
+            self.dfd = _state_dir_fd(create=False)
+            self.lfd = _open_cancel_lock(self.dfd, create=True)
+            _flock_with_deadline(self.lfd, fcntl.LOCK_SH, check_abort=True)
+            self.locked = True
+            if _is_notify_cancelled_at(self.dfd, self.session, self.epoch):
+                self._release()
+                if self.on_blocked is not None:
+                    self.on_blocked()
+                return False
+            if _notify_aborted:
+                raise NotifyCancelled("cancelled")
+            return True
+        except (NotifyCancelled, PollTimeout):
+            self._release()
+            raise
+        except Exception:
+            # Unreadable, symlinked, unsafe, or corrupted state/lock: fail closed.
+            self._release()
+            if _notify_aborted:
+                raise NotifyCancelled("cancelled")
+            if self.on_blocked is not None:
+                self.on_blocked()
+            return False
+
+    def __exit__(self, _exc_type, _exc_val, _exc_tb):
+        self._release()
+        return False
 
 
 def _staged_notify_name(token, session, epoch):
@@ -1310,14 +1442,11 @@ def _is_staged_expired(payload, now):
 
 
 def _stage_notify_payload(session, epoch, bodies):
-    """Atomically write a session+epoch-bound staged notification file; return token or ''."""
+    """Atomically write a session+epoch-bound staged notification file under LOCK_SH; return token or ''."""
     if not bodies or session is None or epoch is None:
-        return ""
-    if _is_notify_cancelled(session, epoch):
         return ""
     tok = os.urandom(16).hex()
     name = _staged_notify_name(tok, session, epoch)
-    staged_path = os.path.join(STATE_DIR, name)
     staged = {
         "token": tok,
         "session": session,
@@ -1325,12 +1454,38 @@ def _stage_notify_payload(session, epoch, bodies):
         "expires_at": time.time() + PENDING_NOTIFY_TTL_SEC,
         "bodies": bodies,
     }
-    if not save_json(staged_path, staged):
+    dfd = None
+    lfd = None
+    locked = False
+    try:
+        dfd = _state_dir_fd(create=True)
+        lfd = _open_cancel_lock(dfd, create=True)
+        _flock_with_deadline(lfd, fcntl.LOCK_SH, check_abort=True)
+        locked = True
+        if _is_notify_cancelled_at(dfd, session, epoch):
+            return ""
+        _save_json_at(dfd, name, staged)
+        return tok
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
         return ""
-    if _is_notify_cancelled(session, epoch):
-        _unlink_state_file(staged_path)
-        return ""
-    return tok
+    finally:
+        if lfd is not None:
+            if locked:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
 
 
 def _claim_staged_notify(token, session, epoch):
@@ -1861,7 +2016,7 @@ class _DbusNotifier:
                 continue
         return False
 
-    def send(self, body, should_continue=None):
+    def send(self, body, should_continue=None, send_guard=None):
         if self.sock is None:
             return False
         if should_continue is not None and not should_continue():
@@ -1885,6 +2040,12 @@ class _DbusNotifier:
                 "susssasa{sv}i",
                 payload,
             )
+            if send_guard is not None:
+                with send_guard() as allowed:
+                    if not allowed:
+                        return False
+                    self._sendall(msg, call_deadline)
+                    return self._read_reply(self.serial, call_deadline)
             if should_continue is not None and not should_continue():
                 return False
             self._sendall(msg, call_deadline)
@@ -1894,7 +2055,7 @@ class _DbusNotifier:
             raise
         except PollTimeout:
             self.close()
-            if should_continue is not None:
+            if should_continue is not None or send_guard is not None:
                 raise
             return False
         except (OSError, EOFError, ValueError):
@@ -1902,7 +2063,7 @@ class _DbusNotifier:
             return False
 
 
-def notify_bodies(bodies, should_continue=None):
+def notify_bodies(bodies, should_continue=None, send_guard=None):
     """Send preformatted plain notification lines over session D-Bus IPC."""
     if not bodies:
         return 0
@@ -1924,13 +2085,13 @@ def notify_bodies(bodies, should_continue=None):
                 continue
             if should_continue is not None and not should_continue():
                 break
-            if not notifier.send(body, should_continue=should_continue):
+            if not notifier.send(body, should_continue=should_continue, send_guard=send_guard):
                 break
             sent += 1
     except NotifyCancelled:
         raise
     except PollTimeout:
-        if should_continue is not None:
+        if should_continue is not None or send_guard is not None:
             raise
     except Exception:
         pass  # a missing or broken notification daemon must not break the poll
@@ -1939,8 +2100,10 @@ def notify_bodies(bodies, should_continue=None):
     return sent
 
 
-def notify(items, should_continue=None):
-    return notify_bodies(_build_notify_bodies(items), should_continue=should_continue)
+def notify(items, should_continue=None, send_guard=None):
+    return notify_bodies(
+        _build_notify_bodies(items), should_continue=should_continue, send_guard=send_guard
+    )
 
 
 def cancel_notify(session_raw, epoch_raw):
@@ -2097,8 +2260,16 @@ def dispatch_notify(token_raw, session_raw, epoch_raw):
         if not should_continue():
             finish(0, cancelled=True)
 
-        sent = notify_bodies(bodies, should_continue=should_continue)
-        finish(sent, cancelled=not should_continue())
+        guard_blocked = [False]
+
+        def _mark_blocked():
+            guard_blocked[0] = True
+
+        def send_guard():
+            return _NotifySendGuard(session, epoch, on_blocked=_mark_blocked)
+
+        sent = notify_bodies(bodies, should_continue=should_continue, send_guard=send_guard)
+        finish(sent, cancelled=guard_blocked[0] or not should_continue())
     except (NotifyCancelled, PollTimeout):
         if has_sigterm:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)

@@ -160,10 +160,13 @@ State lives in `~/.local/state/omarchy-seerr/`:
   monotonic opt-out epoch checked fail-closed before staging and before each
   D-Bus `Notify` (propagating cancellation signals without swallowing them).
   `cancel-notify` serializes the marker read, merge, and atomic write across
-  concurrent helpers via `fcntl.flock` on `.notify_cancel.lock` (bounded by
-  `NOTIFY_DEADLINE_SEC`, failing closed with `notify cancel failed` on lock,
-  symlink, or parse errors rather than overwriting unreadable state), while
-  reader checks synchronize with `LOCK_SH`.
+  concurrent helpers via `fcntl.flock(..., LOCK_EX)` on `.notify_cancel.lock`
+  (bounded by `NOTIFY_DEADLINE_SEC`, failing closed with `notify cancel failed`
+  on lock, symlink, or parse errors rather than overwriting unreadable state),
+  while staging and each `dispatch-notify` D-Bus `Notify` hold `LOCK_SH` across
+  the final opt-out check and the write/send itself so a concurrent
+  `cancel-notify` cannot record opt-out after the final check while a
+  notification is still being sent.
 
 ## Design
 

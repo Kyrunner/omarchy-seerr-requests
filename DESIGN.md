@@ -167,10 +167,12 @@ burst:
 
 1. `SeerrService.qml` never invokes `--notify`. When `notifyOnNew` is enabled, it
    starts `backend.sh --stage-notify <session> <epoch>` (`pollNotifyEpoch`),
-   which validates `(session, epoch)` pre-network, checks `notify_cancel.json`
-   fail-closed, and stages up to 5 sanitized bodies with a single-use 32-hex
-   `notify_token` (`expires_at`: 30s) bound to `(token, session, epoch)` in
-   `pending_notify.<hash>.json` (`0600`) without touching D-Bus.
+   which validates `(session, epoch)` pre-network, holds `LOCK_SH` on
+   `.notify_cancel.lock` (`0600`) across the fail-closed `notify_cancel.json`
+   check and staged file write, and stages up to 5 sanitized bodies with a
+   single-use 32-hex `notify_token` (`expires_at`: 30s) bound to
+   `(token, session, epoch)` in `pending_notify.<hash>.json` (`0600`) without
+   touching D-Bus.
 2. When the poll finishes, `SeerrService.qml` checks
    `svc.notifyOnNew && svc.pollNotifyEpoch === svc.notifyEpoch` *after* the
    HTTP round-trip. Only if still opted in at that same epoch does it launch
@@ -194,11 +196,14 @@ burst:
    staged file via an in-directory `os.rename()` to a unique `.claim` name
    (so concurrent workers cannot duplicate or discard each other's deliveries),
    verifies the bound `token`, `session`, and `epoch` inside the payload, and
-   re-checks live opt-out state (synchronized via `LOCK_SH` on
-   `.notify_cancel.lock`, fail-closed) before D-Bus connect and before
-   every individual `Notify` socket send (propagating `NotifyCancelled` /
-   `PollTimeout` straight out of preference reads so cancellation is never
-   swallowed).
+   re-checks live opt-out state (fail-closed) before D-Bus connect and — while
+   holding `LOCK_SH` on `.notify_cancel.lock` (creating it `0600` if absent) —
+   across the final opt-out check and each individual `Notify` D-Bus socket
+   send/reply (propagating `NotifyCancelled` / `PollTimeout` straight out of
+   preference reads and lock waits so cancellation is never swallowed). Because
+   `LOCK_SH` stays held through the D-Bus send, a concurrent `cancel-notify`
+   (`LOCK_EX`) cannot record opt-out between the final check and the send while
+   private request details are still transmitted.
 
 Seen IDs persist to `~/.local/state/omarchy-seerr/seen.json`. Without that, every
 shell restart re-toasts every pending request — the behavior that gets a plugin
