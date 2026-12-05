@@ -122,19 +122,26 @@ print(poll.load_json(poll.ENDPOINT_FILE, "default"))
 PY
 )"
 
-printf '{"token":"deadbeef"}\n' > "$WORK/real/omarchy-seerr/pending_notify.json"
-XDG_STATE_HOME="$WORK/linked" run_py <<'PY' >/dev/null 2>&1
+STAGED_NAME=$(run_py <<'PY' 2>/dev/null
 import poll
-poll._unlink_state_file(poll.PENDING_NOTIFY_FILE)
+print(poll._staged_notify_name("0123456789abcdef0123456789abcdef", "abcdef0123456789abcdef0123456789", 0))
 PY
-check "symlinked state root is not unlinked through" \
-  "present" "$([ -e "$WORK/real/omarchy-seerr/pending_notify.json" ] && echo present || echo absent)"
-XDG_STATE_HOME="$WORK/real" run_py <<'PY' >/dev/null 2>&1
-import poll
-poll._unlink_state_file(poll.PENDING_NOTIFY_FILE)
+)
+[ -n "$STAGED_NAME" ] || STAGED_NAME="missing_staged_name"
+printf '{"token":"0123456789abcdef0123456789abcdef"}\n' > "$WORK/real/omarchy-seerr/$STAGED_NAME"
+XDG_STATE_HOME="$WORK/linked" run_py "$STAGED_NAME" <<'PY' >/dev/null 2>&1
+import os, poll, sys
+poll._unlink_state_file(os.path.join(poll.STATE_DIR, sys.argv[1]))
+poll._claim_staged_notify("0123456789abcdef0123456789abcdef", "abcdef0123456789abcdef0123456789", 0)
+PY
+check "symlinked state root is not unlinked or claimed through" \
+  "present" "$([ -e "$WORK/real/omarchy-seerr/$STAGED_NAME" ] && echo present || echo absent)"
+XDG_STATE_HOME="$WORK/real" run_py "$STAGED_NAME" <<'PY' >/dev/null 2>&1
+import os, poll, sys
+poll._unlink_state_file(os.path.join(poll.STATE_DIR, sys.argv[1]))
 PY
 check "_unlink_state_file deletes regular state file inside safe dir" \
-  "absent" "$([ -e "$WORK/real/omarchy-seerr/pending_notify.json" ] && echo present || echo absent)"
+  "absent" "$([ -e "$WORK/real/omarchy-seerr/$STAGED_NAME" ] && echo present || echo absent)"
 
 # ---------------------------------------------------------------- 7. symlink higher up
 # Not just the last parent: a symlink two levels above the state dir.

@@ -61,7 +61,6 @@ STATE_DIR = os.path.join(
 SEEN_FILE = os.path.join(STATE_DIR, "seen.json")
 TITLES_FILE = os.path.join(STATE_DIR, "titles.json")
 ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
-PENDING_NOTIFY_FILE = os.path.join(STATE_DIR, "pending_notify.json")
 NOTIFY_CANCEL_FILE = os.path.join(STATE_DIR, "notify_cancel.json")
 
 # Long enough that moving around the house does not thrash the choice, short
@@ -101,12 +100,16 @@ MAX_NOTIFY_BODY_LEN = 300
 MAX_DBUS_LINE_BYTES = 4096
 MAX_DBUS_MSG_BYTES = 64 * 1024
 MAX_DBUS_SKIP_MSGS = 64
+MAX_CANCEL_SESSIONS = 16
+MAX_STAGED_SCAN = 128
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
 _POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{1,128}$")
 _NOTIFY_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _NOTIFY_SESSION_RE = re.compile(r"^[0-9a-f]{16,32}$")
+_STAGED_NOTIFY_RE = re.compile(r"^pending_notify\.[0-9a-f]{32}\.json$")
+_STAGED_CLAIM_RE = re.compile(r"^\.pending_notify\.[0-9a-f]{32}\.json\.[0-9a-f]{16}\.claim$")
 
 _notify_aborted = False
 
@@ -130,6 +133,10 @@ class EndpointRefused(Exception):
 
 class PollTimeout(Exception):
     """The whole-operation deadline expired before completion."""
+
+
+class NotifyCancelled(BaseException):
+    """Notification delivery was cancelled via SIGTERM or opt-out."""
 
 
 _deadline = None
@@ -859,45 +866,58 @@ def _state_dir_fd(create=True):
         if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             # Anyone who can write here can plant the file we are about to open.
             raise PermissionError("state directory is writable by others")
-    except Exception:
+    except BaseException:
         os.close(fd)
         raise
     return fd
 
 
-def load_json(path, default):
-    dfd = None
+def _read_json_at(dfd, name):
+    """Read and parse a regular, owner-owned, size-bounded JSON file inside dfd."""
     fd = None
     try:
-        dfd = _state_dir_fd(create=False)
         flags = os.O_RDONLY | os.O_NOFOLLOW
         if hasattr(os, "O_NONBLOCK"):
             flags |= os.O_NONBLOCK
-        fd = os.open(os.path.basename(path), flags, dir_fd=dfd)
+        fd = os.open(name, flags, dir_fd=dfd)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return default
+            raise ValueError("state file is not regular")
         if st.st_uid != os.getuid():
-            return default
+            raise PermissionError("state file is not ours")
         if st.st_size > MAX_STATE_BYTES:
-            return default
+            raise ValueError("state file too large")
         f = os.fdopen(fd, "r", encoding="utf-8")
         fd = None
         with f:
             raw = f.read(MAX_STATE_BYTES + 1)
             if len(raw.encode("utf-8")) > MAX_STATE_BYTES:
-                return default
+                raise ValueError("state file too large")
             return json.loads(raw)
-    except Exception:
-        return default
     finally:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        if dfd is not None:
-            os.close(dfd)
+
+
+def _load_json_strict(path):
+    """Read a state JSON file inside STATE_DIR without swallowing errors."""
+    dfd = _state_dir_fd(create=False)
+    try:
+        return _read_json_at(dfd, os.path.basename(path))
+    finally:
+        os.close(dfd)
+
+
+def load_json(path, default):
+    try:
+        return _load_json_strict(path)
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
+        return default
 
 
 def save_json(path, data):
@@ -911,6 +931,7 @@ def save_json(path, data):
     """
     name = os.path.basename(path)
     dfd = None
+    fd = None
     tmp = None
     try:
         dfd = _state_dir_fd(create=True)
@@ -918,16 +939,25 @@ def save_json(path, data):
         fd = os.open(
             tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd
         )
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None
+        with f:
             json.dump(data, f)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = None
         return True
+    except (NotifyCancelled, PollTimeout):
+        raise
     except Exception:
         return False  # state is a convenience; losing it must never break the poll
     finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if dfd is not None:
             if tmp is not None:
                 try:
@@ -1109,15 +1139,220 @@ def _parse_notify_epoch(val):
     return n if 0 <= n <= (1 << 53) else None
 
 
+def _parse_cancel_state(data):
+    """Parse validated session -> max-cancelled-epoch map, or None if malformed."""
+    if not isinstance(data, dict):
+        return None
+    sessions = {}
+    if "sessions" in data:
+        raw_map = data.get("sessions")
+        if not isinstance(raw_map, dict) or len(raw_map) > MAX_CANCEL_SESSIONS:
+            return None
+        for k, v in raw_map.items():
+            s = _parse_notify_session(k)
+            e = _parse_notify_epoch(v)
+            if s is None or e is None:
+                return None
+            sessions[s] = e
+    if "session" in data or "epoch" in data:
+        s = _parse_notify_session(data.get("session"))
+        e = _parse_notify_epoch(data.get("epoch"))
+        if s is None or e is None:
+            return None
+        prev = sessions.get(s)
+        if prev is None or e > prev:
+            sessions[s] = e
+    if not sessions:
+        return None
+    return sessions
+
+
 def _is_notify_cancelled(session, epoch):
-    """True when the widget recorded an opt-out at or past (session, epoch)."""
+    """True when opted out at or past (session, epoch), or if opt-out state cannot be verified."""
+    if _notify_aborted:
+        raise NotifyCancelled("cancelled")
     if session is None or epoch is None:
+        return True
+    try:
+        data = _load_json_strict(NOTIFY_CANCEL_FILE)
+    except FileNotFoundError:
+        if _notify_aborted:
+            raise NotifyCancelled("cancelled")
         return False
-    data = load_json(NOTIFY_CANCEL_FILE, {})
-    if not isinstance(data, dict) or data.get("session") != session:
-        return False
-    saved_epoch = _parse_notify_epoch(data.get("epoch"))
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
+        # Unreadable, symlinked, unsafe, or corrupted opt-out state: fail closed
+        # so private request details are never sent when preference cannot be verified.
+        if _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        return True
+    if _notify_aborted:
+        raise NotifyCancelled("cancelled")
+    sessions = _parse_cancel_state(data)
+    if sessions is None:
+        return True
+    saved_epoch = sessions.get(session)
     return saved_epoch is not None and saved_epoch >= epoch
+
+
+def _staged_notify_name(token, session, epoch):
+    """Filename inside STATE_DIR cryptographically bound to (token, session, epoch)."""
+    digest = hashlib.sha256(
+        ("%s:%s:%d" % (token, session, epoch)).encode("ascii")
+    ).hexdigest()[:32]
+    return "pending_notify.%s.json" % digest
+
+
+def _is_staged_expired(payload, now):
+    if not isinstance(payload, dict):
+        return True
+    exp = payload.get("expires_at")
+    return (
+        isinstance(exp, bool)
+        or not isinstance(exp, (int, float))
+        or not math.isfinite(float(exp))
+        or now > float(exp)
+        or float(exp) > now + PENDING_NOTIFY_TTL_SEC + 5.0
+    )
+
+
+def _stage_notify_payload(session, epoch, bodies):
+    """Atomically write a session+epoch-bound staged notification file; return token or ''."""
+    if not bodies or session is None or epoch is None:
+        return ""
+    if _is_notify_cancelled(session, epoch):
+        return ""
+    tok = os.urandom(16).hex()
+    name = _staged_notify_name(tok, session, epoch)
+    staged_path = os.path.join(STATE_DIR, name)
+    staged = {
+        "token": tok,
+        "session": session,
+        "epoch": epoch,
+        "expires_at": time.time() + PENDING_NOTIFY_TTL_SEC,
+        "bodies": bodies,
+    }
+    if not save_json(staged_path, staged):
+        return ""
+    if _is_notify_cancelled(session, epoch):
+        _unlink_state_file(staged_path)
+        return ""
+    return tok
+
+
+def _claim_staged_notify(token, session, epoch):
+    """Atomically claim and remove the staged notification bound to (token, session, epoch).
+
+    Uses an atomic in-directory os.rename() to a unique .claim name so at most
+    one worker can ever claim a staged delivery. Because the staged filename is
+    bound to (token, session, epoch), workers for a different token, session, or
+    epoch can neither read nor discard this delivery.
+    """
+    name = _staged_notify_name(token, session, epoch)
+    claim_name = ".%s.%s.claim" % (name, os.urandom(8).hex())
+    dfd = None
+    claimed = False
+    try:
+        dfd = _state_dir_fd(create=False)
+        try:
+            os.rename(name, claim_name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        claimed = True
+        payload = _read_json_at(dfd, claim_name)
+        try:
+            os.unlink(claim_name, dir_fd=dfd)
+            claimed = False
+        except FileNotFoundError:
+            claimed = False
+        return payload
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
+        return None
+    finally:
+        if dfd is not None:
+            if claimed:
+                try:
+                    os.unlink(claim_name, dir_fd=dfd)
+                except OSError:
+                    pass
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+
+
+def _prune_staged_notify(cancel_session=None, cancel_epoch=None):
+    """Best-effort bounded cleanup of expired or cancelled staged notification files.
+
+    Never removes valid, unexpired staged files belonging to another session or
+    a newer epoch.
+    """
+    dfd = None
+    try:
+        dfd = _state_dir_fd(create=False)
+        names = os.listdir(dfd)
+        now = time.time()
+        scanned = 0
+        for name in names:
+            if _STAGED_CLAIM_RE.fullmatch(name):
+                scanned += 1
+                if scanned > MAX_STAGED_SCAN:
+                    break
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                    if stat.S_ISREG(st.st_mode) and (now - st.st_mtime) > (PENDING_NOTIFY_TTL_SEC + 5.0):
+                        os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+                continue
+            if not _STAGED_NOTIFY_RE.fullmatch(name):
+                continue
+            scanned += 1
+            if scanned > MAX_STAGED_SCAN:
+                break
+            should_remove = False
+            try:
+                payload = _read_json_at(dfd, name)
+            except FileNotFoundError:
+                continue
+            except (NotifyCancelled, PollTimeout):
+                raise
+            except Exception:
+                try:
+                    st = os.lstat(name, dir_fd=dfd)
+                    if (now - st.st_mtime) > (PENDING_NOTIFY_TTL_SEC + 5.0):
+                        should_remove = True
+                except OSError:
+                    pass
+            else:
+                if _is_staged_expired(payload, now):
+                    should_remove = True
+                elif (
+                    cancel_session is not None
+                    and cancel_epoch is not None
+                    and payload.get("session") == cancel_session
+                ):
+                    staged_ep = _parse_notify_epoch(payload.get("epoch"))
+                    if staged_ep is not None and staged_ep <= cancel_epoch:
+                        should_remove = True
+            if should_remove:
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
+        pass
+    finally:
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
 
 
 def _build_notify_bodies(items):
@@ -1472,6 +1707,14 @@ class _DbusNotifier:
                 if self._read_reply(self.serial, call_deadline):
                     return True
                 self.close()
+            except NotifyCancelled:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                self.close()
+                raise
             except PollTimeout:
                 if sock is not None:
                     try:
@@ -1518,7 +1761,15 @@ class _DbusNotifier:
                 return False
             self._sendall(msg, call_deadline)
             return self._read_reply(self.serial, call_deadline)
-        except (OSError, EOFError, ValueError, PollTimeout):
+        except NotifyCancelled:
+            self.close()
+            raise
+        except PollTimeout:
+            self.close()
+            if should_continue is not None:
+                raise
+            return False
+        except (OSError, EOFError, ValueError):
             self.close()
             return False
 
@@ -1548,6 +1799,11 @@ def notify_bodies(bodies, should_continue=None):
             if not notifier.send(body, should_continue=should_continue):
                 break
             sent += 1
+    except NotifyCancelled:
+        raise
+    except PollTimeout:
+        if should_continue is not None:
+            raise
     except Exception:
         pass  # a missing or broken notification daemon must not break the poll
     finally:
@@ -1560,25 +1816,49 @@ def notify(items, should_continue=None):
 
 
 def cancel_notify(session_raw, epoch_raw):
-    """Invalidate any staged notification delivery and record opt-out epoch."""
+    """Persist opt-out epoch and remove matching staged notification deliveries."""
     session = _parse_notify_session(session_raw)
     epoch = _parse_notify_epoch(epoch_raw)
     if session is None or epoch is None:
         die("invalid notify cancel")
-    _unlink_state_file(PENDING_NOTIFY_FILE)
-    existing = load_json(NOTIFY_CANCEL_FILE, {})
-    if isinstance(existing, dict) and existing.get("session") == session:
-        prev_epoch = _parse_notify_epoch(existing.get("epoch"))
-        if prev_epoch is not None and prev_epoch > epoch:
-            epoch = prev_epoch
-    save_json(NOTIFY_CANCEL_FILE, {"session": session, "epoch": epoch})
+
+    sessions = {}
+    try:
+        existing = _load_json_strict(NOTIFY_CANCEL_FILE)
+    except FileNotFoundError:
+        existing = None
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
+        existing = None
+
+    if existing is not None:
+        parsed = _parse_cancel_state(existing)
+        if parsed is not None:
+            sessions = parsed
+    prev_epoch = sessions.get(session)
+    if prev_epoch is not None and prev_epoch > epoch:
+        epoch = prev_epoch
+    sessions[session] = epoch
+    if len(sessions) > MAX_CANCEL_SESSIONS:
+        kept = {session: epoch}
+        for k in list(sessions.keys())[-(MAX_CANCEL_SESSIONS - 1):]:
+            if k != session:
+                kept[k] = sessions[k]
+        sessions = kept
+
+    marker = {"session": session, "epoch": epoch, "sessions": sessions}
+    if not save_json(NOTIFY_CANCEL_FILE, marker):
+        die("notify cancel failed")
+
+    _prune_staged_notify(cancel_session=session, cancel_epoch=epoch)
     _disarm_alarm()
     print(json.dumps({"ok": True}))
     sys.exit(0)
 
 
 def dispatch_notify(token_raw, session_raw, epoch_raw):
-    """Consume staged notifications once and deliver only if still opted in."""
+    """Atomically claim a session/epoch-bound staged notification and deliver if opted in."""
     global _notify_aborted
     _notify_aborted = False
 
@@ -1589,8 +1869,16 @@ def dispatch_notify(token_raw, session_raw, epoch_raw):
     if session is None or epoch is None:
         die("invalid notify dispatch")
 
+    staged_path = os.path.join(STATE_DIR, _staged_notify_name(token_raw, session, epoch))
+
     def should_continue():
-        return (not _notify_aborted) and (not _is_notify_cancelled(session, epoch))
+        if _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        if _is_notify_cancelled(session, epoch):
+            return False
+        if _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        return True
 
     has_sigterm = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
     prev_sigterm = signal.getsignal(signal.SIGTERM) if has_sigterm else None
@@ -1598,14 +1886,14 @@ def dispatch_notify(token_raw, session_raw, epoch_raw):
         def _on_cancel_term(_signum, _frame):
             global _notify_aborted
             _notify_aborted = True
-            raise PollTimeout("cancelled")
+            raise NotifyCancelled("cancelled")
 
         signal.signal(signal.SIGTERM, _on_cancel_term)
 
     def finish(sent_count, *, cancelled=False):
         _disarm_alarm()
         if _notify_aborted:
-            _unlink_state_file(PENDING_NOTIFY_FILE)
+            _unlink_state_file(staged_path)
             if os.environ.get("SEERR_MANAGED_TIMEOUT") == "1":
                 sys.exit(143)
         print(json.dumps({"ok": True, "sent": sent_count, "cancelled": cancelled}))
@@ -1614,24 +1902,19 @@ def dispatch_notify(token_raw, session_raw, epoch_raw):
     _start_deadline(NOTIFY_DEADLINE_SEC)
     try:
         if not should_continue():
-            _unlink_state_file(PENDING_NOTIFY_FILE)
+            _unlink_state_file(staged_path)
             finish(0, cancelled=True)
 
-        payload = load_json(PENDING_NOTIFY_FILE, None)
-        _unlink_state_file(PENDING_NOTIFY_FILE)
-
-        if not isinstance(payload, dict) or payload.get("token") != token_raw:
+        payload = _claim_staged_notify(token_raw, session, epoch)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("token") != token_raw
+            or payload.get("session") != session
+            or _parse_notify_epoch(payload.get("epoch")) != epoch
+        ):
             finish(0)
 
-        exp = payload.get("expires_at")
-        now = time.time()
-        if (
-            isinstance(exp, bool)
-            or not isinstance(exp, (int, float))
-            or not math.isfinite(float(exp))
-            or now > float(exp)
-            or float(exp) > now + PENDING_NOTIFY_TTL_SEC + 5.0
-        ):
+        if _is_staged_expired(payload, time.time()):
             finish(0)
 
         raw_bodies = payload.get("bodies")
@@ -1640,13 +1923,17 @@ def dispatch_notify(token_raw, session_raw, epoch_raw):
 
         bodies = [_sanitize_text(b, MAX_NOTIFY_BODY_LEN) for b in raw_bodies if isinstance(b, str)]
         bodies = [b for b in bodies if b]
-        if not bodies or not should_continue():
-            finish(0, cancelled=not should_continue())
+        if not bodies:
+            finish(0)
+        if not should_continue():
+            finish(0, cancelled=True)
 
         sent = notify_bodies(bodies, should_continue=should_continue)
         finish(sent, cancelled=not should_continue())
-    except PollTimeout:
-        _unlink_state_file(PENDING_NOTIFY_FILE)
+    except (NotifyCancelled, PollTimeout):
+        if has_sigterm:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        _unlink_state_file(staged_path)
         finish(0, cancelled=True)
     finally:
         _disarm_alarm()
@@ -1672,6 +1959,14 @@ def main():
     if not URL or not API_KEY:
         die("not configured")
 
+    stage_session = None
+    stage_epoch = None
+    if STAGE_NOTIFY:
+        stage_session = _parse_notify_session(NOTIFY_SESSION)
+        stage_epoch = _parse_notify_epoch(NOTIFY_EPOCH_RAW)
+        if stage_session is None or stage_epoch is None:
+            die("invalid notify stage")
+
     _LAST_ENDPOINT = None
 
     _start_deadline(POLL_DEADLINE_SEC)
@@ -1688,7 +1983,7 @@ def main():
             # Prune so a request approved elsewhere cannot re-notify if it somehow
             # returns to pending, and so the file tracks the queue rather than growing.
             save_json(SEEN_FILE, [])
-            _unlink_state_file(PENDING_NOTIFY_FILE)
+            _prune_staged_notify()
             _disarm_alarm()
             print(json.dumps({"ok": True, "pending": 0, "requests": [], "truncated": False,
                               "endpoint": current_endpoint()}))
@@ -1771,7 +2066,7 @@ def main():
             # First run: adopt the existing backlog silently. Toasting a queue that
             # has been sitting there for days is noise, not news.
             save_json(SEEN_FILE, ids)
-            _unlink_state_file(PENDING_NOTIFY_FILE)
+            _prune_staged_notify()
         else:
             if isinstance(seen_raw, list):
                 seen = {x for x in seen_raw if isinstance(x, int) and not isinstance(x, bool)}
@@ -1782,28 +2077,13 @@ def main():
             # them on later announces what arrives next -- not the whole backlog.
             save_json(SEEN_FILE, ids)
             if STAGE_NOTIFY:
-                sess = _parse_notify_session(NOTIFY_SESSION)
-                ep = _parse_notify_epoch(NOTIFY_EPOCH_RAW)
-                if fresh and not _is_notify_cancelled(sess, ep):
+                _prune_staged_notify()
+                if fresh:
                     bodies = _build_notify_bodies(fresh)
-                    tok = os.urandom(16).hex()
-                    staged = {
-                        "token": tok,
-                        "expires_at": time.time() + PENDING_NOTIFY_TTL_SEC,
-                        "bodies": bodies,
-                    }
-                    if bodies and save_json(PENDING_NOTIFY_FILE, staged):
-                        notify_token = tok
-                    else:
-                        _unlink_state_file(PENDING_NOTIFY_FILE)
-                else:
-                    _unlink_state_file(PENDING_NOTIFY_FILE)
+                    notify_token = _stage_notify_payload(stage_session, stage_epoch, bodies)
             elif NOTIFY:
-                _unlink_state_file(PENDING_NOTIFY_FILE)
                 if fresh:
                     notify(fresh)
-            else:
-                _unlink_state_file(PENDING_NOTIFY_FILE)
 
         _disarm_alarm()
         result = {

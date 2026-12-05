@@ -167,25 +167,33 @@ burst:
 
 1. `SeerrService.qml` never invokes `--notify`. When `notifyOnNew` is enabled, it
    starts `backend.sh --stage-notify <session> <epoch>` (`pollNotifyEpoch`),
-   which checks `notify_cancel.json` before staging up to 5 sanitized bodies and
-   a consume-once 32-hex `notify_token` (`expires_at`: 30s) in
-   `pending_notify.json` (`0600`) without touching D-Bus.
+   which validates `(session, epoch)` pre-network, checks `notify_cancel.json`
+   fail-closed, and stages up to 5 sanitized bodies with a single-use 32-hex
+   `notify_token` (`expires_at`: 30s) bound to `(token, session, epoch)` in
+   `pending_notify.<hash>.json` (`0600`) without touching D-Bus.
 2. When the poll finishes, `SeerrService.qml` checks
    `svc.notifyOnNew && svc.pollNotifyEpoch === svc.notifyEpoch` *after* the
    HTTP round-trip. Only if still opted in at that same epoch does it launch
    `notifyProc` (`backend.sh dispatch-notify <token> <session> <epoch>`, passing
    only opaque hex/decimal arguments — never titles or requester names);
-   otherwise it invokes `cancel-notify` to unlink `pending_notify.json`.
+   otherwise it invokes `cancel-notify` to persist opt-out and prune matching
+   staged deliveries.
 3. Turning `notifyOnNew` off increments `notifyEpoch`, records `optOutEpoch`,
    clears any queued token, terminates an active `notifyProc` (`SIGTERM`), and
-   runs `backend.sh cancel-notify <session> <optOutEpoch>` to unlink
-   `pending_notify.json` and advance `notify_cancel.json`.
+   runs `backend.sh cancel-notify <session> <optOutEpoch>` to persist
+   `notify_cancel.json` (surfacing `notify cancel failed` with non-zero exit if
+   the opt-out marker cannot be persisted) and prune staged deliveries matching
+   `(session, <= optOutEpoch)` without discarding other sessions or newer epochs.
 4. `dispatch-notify` and `cancel-notify` run in `backend.sh` *before* loading
    `config.json`, so they never read config files or receive `SEERR_API_KEY`.
-   `dispatch-notify` unlinks `pending_notify.json` immediately on consume and
-   checks `(not _notify_aborted) and (not _is_notify_cancelled(session, epoch))`
-   before opening D-Bus and again before every individual `Notify` socket send
-   (while its `SIGTERM` handler aborts mid-call if stopped on opt-out).
+   `dispatch-notify` atomically claims its own `(token, session, epoch)`-bound
+   staged file via an in-directory `os.rename()` to a unique `.claim` name
+   (so concurrent workers cannot duplicate or discard each other's deliveries),
+   verifies the bound `token`, `session`, and `epoch` inside the payload, and
+   re-checks live opt-out state fail-closed before D-Bus connect and before
+   every individual `Notify` socket send (propagating `NotifyCancelled` /
+   `PollTimeout` straight out of preference reads so cancellation is never
+   swallowed).
 
 Seen IDs persist to `~/.local/state/omarchy-seerr/seen.json`. Without that, every
 shell restart re-toasts every pending request — the behavior that gets a plugin

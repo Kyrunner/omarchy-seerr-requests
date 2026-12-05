@@ -137,7 +137,9 @@ go through Seerr's web UI. Internally the widget uses `--stage-notify`,
 never read `config.json` or receive `api_key`). Failures are distinct on purpose
 — `not configured`, `bad config`, `url must be https`, `public_url must be
 https`, `unreachable`, `auth failed`, `tls verify failed`, `invalid response`,
-`poll timed out`, `timed out`, `unknown command`, `http 500` — because a dead
+`poll timed out`, `timed out`, `unknown command`, `invalid notify stage`,
+`invalid notify dispatch`, `invalid notify cancel`, `notify cancel failed`,
+`http 500` — because a dead
 API key or broken server must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
@@ -148,11 +150,16 @@ State lives in `~/.local/state/omarchy-seerr/`:
   to delete; it refills.
 - `endpoint.json` — remembers the LAN vs `public_url` choice for 10 minutes. Safe
   to delete; the next poll re-probes `url` first.
-- `pending_notify.json` — transient staged notification queue with a random
-  32-hex single-use token (30s TTL); unlinked immediately when consumed by
-  `dispatch-notify` or invalidated by `cancel-notify`.
-- `notify_cancel.json` — widget session + monotonic opt-out epoch checked before
-  staging and before each D-Bus `Notify`.
+- `pending_notify.<hash>.json` — transient staged notification file (`0600`,
+  30s TTL) keyed by a random 32-hex single-use token and bound to its original
+  `(session, epoch)`; atomically claimed once via in-directory `rename` by
+  `dispatch-notify` (and pruned for matching `(session, <= epoch)` by
+  `cancel-notify`) so concurrent workers cannot duplicate or discard each
+  other's deliveries.
+- `notify_cancel.json` — per-session monotonic opt-out epoch checked fail-closed
+  before staging and before each D-Bus `Notify` (propagating cancellation
+  signals without swallowing them; `cancel-notify` fails with
+  `notify cancel failed` if persisting the marker fails).
 
 ## Design
 
