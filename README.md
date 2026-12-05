@@ -156,10 +156,14 @@ State lives in `~/.local/state/omarchy-seerr/`:
   `dispatch-notify` (and pruned for matching `(session, <= epoch)` by
   `cancel-notify`) so concurrent workers cannot duplicate or discard each
   other's deliveries.
-- `notify_cancel.json` — per-session monotonic opt-out epoch checked fail-closed
-  before staging and before each D-Bus `Notify` (propagating cancellation
-  signals without swallowing them; `cancel-notify` fails with
-  `notify cancel failed` if persisting the marker fails).
+- `notify_cancel.json` (plus `.notify_cancel.lock`, `0600`) — per-session
+  monotonic opt-out epoch checked fail-closed before staging and before each
+  D-Bus `Notify` (propagating cancellation signals without swallowing them).
+  `cancel-notify` serializes the marker read, merge, and atomic write across
+  concurrent helpers via `fcntl.flock` on `.notify_cancel.lock` (bounded by
+  `NOTIFY_DEADLINE_SEC`, failing closed with `notify cancel failed` on lock,
+  symlink, or parse errors rather than overwriting unreadable state), while
+  reader checks synchronize with `LOCK_SH`.
 
 ## Design
 

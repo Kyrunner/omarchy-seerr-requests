@@ -9,6 +9,7 @@ directories (zero real servers, credentials, or media metadata).
 """
 
 import contextlib
+import fcntl
 import http.server
 import io
 import json
@@ -135,6 +136,7 @@ class HardeningTests(unittest.TestCase):
             "NOTIFY_EPOCH_RAW": poll.NOTIFY_EPOCH_RAW,
             "POLL_DEADLINE_SEC": poll.POLL_DEADLINE_SEC,
             "NOTIFY_DEADLINE_SEC": poll.NOTIFY_DEADLINE_SEC,
+            "MAX_CANCEL_SESSIONS": poll.MAX_CANCEL_SESSIONS,
             "LAN_TIMEOUT": poll.LAN_TIMEOUT,
             "PUBLIC_TIMEOUT": poll.PUBLIC_TIMEOUT,
             "_chosen": poll._chosen,
@@ -1984,6 +1986,367 @@ class HardeningTests(unittest.TestCase):
             ["u2 requested A2 (2026)", "u3 requested B5 (2026)"],
         )
 
+    def test_cancel_notify_serialized_lock_merge_and_hardening(self):
+        sdir = self._mkdir700("cancel_lock_state", "omarchy-seerr")
+        self._set_state_dir(sdir)
+        state_home = os.path.dirname(sdir)
+        base_env = dict(
+            os.environ,
+            XDG_STATE_HOME=state_home,
+            OMARCHY_SEERR_CONFIG="/no/such/cfg.json",
+        )
+        sessions = [("%032x" % (i + 1)) for i in range(8)]
+
+        # 1. Overlapping multi-process cancel-notify race across sessions and out-of-order epochs.
+        work_items = [
+            (sessions[0], "1"),
+            (sessions[1], "2"),
+            (sessions[0], "5"),
+            (sessions[2], "4"),
+            (sessions[3], "6"),
+            (sessions[0], "3"),
+            (sessions[4], "8"),
+            (sessions[5], "10"),
+            (sessions[0], "9"),
+            (sessions[6], "12"),
+            (sessions[7], "14"),
+            (sessions[0], "2"),
+        ]
+        procs = [
+            subprocess.Popen(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "cancel-notify", s, ep],
+                env=base_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for s, ep in work_items
+        ]
+        for p in procs:
+            out_p, err_p = p.communicate(timeout=15)
+            self.assertEqual(p.returncode, 0, err_p)
+            self.assertTrue(json.loads(out_p.strip())["ok"])
+
+        with open(poll.NOTIFY_CANCEL_FILE) as f:
+            marker = json.load(f)
+        self.assertEqual(set(marker["sessions"].keys()), set(sessions))
+        self.assertEqual(marker["sessions"][sessions[0]], 9)
+        self.assertEqual(marker["sessions"][sessions[1]], 2)
+        self.assertEqual(marker["sessions"][sessions[2]], 4)
+        self.assertEqual(marker["sessions"][sessions[3]], 6)
+        self.assertEqual(marker["sessions"][sessions[4]], 8)
+        self.assertEqual(marker["sessions"][sessions[5]], 10)
+        self.assertEqual(marker["sessions"][sessions[6]], 12)
+        self.assertEqual(marker["sessions"][sessions[7]], 14)
+
+        # 2a. LOCK_SH in _is_notify_cancelled synchronizes with an active LOCK_EX updater.
+        lock_path = os.path.join(sdir, poll.NOTIFY_CANCEL_LOCK)
+        lfd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            reader_res = []
+            reader_ready = threading.Event()
+
+            def _reader():
+                reader_ready.set()
+                res = poll._is_notify_cancelled(sessions[0], 11)
+                reader_res.append((time.monotonic(), res))
+
+            rt = threading.Thread(target=_reader)
+            rt.start()
+            reader_ready.wait(timeout=2)
+            time.sleep(0.08)
+            self.assertEqual(reader_res, [], "_is_notify_cancelled must wait while LOCK_EX writer holds lock")
+
+            marker["sessions"][sessions[0]] = 11
+            marker["session"] = sessions[0]
+            marker["epoch"] = 11
+            tmp_m = poll.NOTIFY_CANCEL_FILE + ".locktest.tmp"
+            with open(tmp_m, "w") as f:
+                json.dump(marker, f)
+            os.replace(tmp_m, poll.NOTIFY_CANCEL_FILE)
+            release_ts = time.monotonic()
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+            rt.join(timeout=5)
+            self.assertEqual(len(reader_res), 1)
+            self.assertTrue(reader_res[0][1])
+            self.assertGreaterEqual(reader_res[0][0], release_ts - 0.005)
+        finally:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lfd)
+
+        # 2b. Overlapping cancel-notify calls right after a delivery is claimed never erase the opt-out.
+        sdir2 = self._mkdir700("cancel_claimed_race", "omarchy-seerr")
+        self._set_state_dir(sdir2)
+        env2 = dict(base_env, XDG_STATE_HOME=os.path.dirname(sdir2))
+        sess_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        sess_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        tok_a = poll._stage_notify_payload(sess_a, 0, ["alice requested Claimed Film (2026)"])
+        self.assertRegex(tok_a, r"^[0-9a-f]{32}$")
+
+        sock_r = os.path.join(self.tmp.name, "dbus_cancel_race.sock")
+        dsr, dtr, rec_r, _ = self._start_fake_dbus(sock_r)
+        old_dbus = os.environ.get("DBUS_SESSION_BUS_ADDRESS")
+        os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + sock_r
+        orig_claim = poll._claim_staged_notify
+        poll._notify_aborted = False
+
+        def _claim_then_overlap_cancel(token, session, epoch):
+            claimed = orig_claim(token, session, epoch)
+            c_procs = [
+                subprocess.Popen(
+                    [os.path.join(PLUGIN_DIR, "backend.sh"), "cancel-notify", sess_a, "1"],
+                    env=env2,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ),
+                subprocess.Popen(
+                    [os.path.join(PLUGIN_DIR, "backend.sh"), "cancel-notify", sess_b, "5"],
+                    env=env2,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ),
+            ]
+            for cp in c_procs:
+                co, ce = cp.communicate(timeout=10)
+                self.assertEqual(cp.returncode, 0, ce)
+                self.assertTrue(json.loads(co.strip())["ok"])
+            return claimed
+
+        buf = io.StringIO()
+        exit_code = None
+        poll._claim_staged_notify = _claim_then_overlap_cancel
+        try:
+            with contextlib.redirect_stdout(buf):
+                try:
+                    poll.dispatch_notify(tok_a, sess_a, "0")
+                except SystemExit as e:
+                    exit_code = e.code
+        finally:
+            poll._claim_staged_notify = orig_claim
+            if old_dbus is None:
+                os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            else:
+                os.environ["DBUS_SESSION_BUS_ADDRESS"] = old_dbus
+            dsr.close()
+            dtr.join(timeout=2)
+
+        self.assertEqual(exit_code, 0)
+        disp_out = json.loads(buf.getvalue().strip())
+        self.assertEqual(disp_out["sent"], 0)
+        self.assertTrue(disp_out["cancelled"])
+        self.assertEqual(rec_r, [])
+        with open(poll.NOTIFY_CANCEL_FILE) as f:
+            merged_r = json.load(f)
+        self.assertEqual(merged_r["sessions"][sess_a], 1)
+        self.assertEqual(merged_r["sessions"][sess_b], 5)
+
+        # 3. Fail closed on corrupt, malformed, or symlinked existing notify_cancel.json (never overwrite).
+        sess_c = "cccccccccccccccccccccccccccccccc"
+        for bad_kind in ("corrupt", "malformed", "symlink"):
+            bd = self._mkdir700("bad_cancel_%s" % bad_kind, "omarchy-seerr")
+            b_env = dict(base_env, XDG_STATE_HOME=os.path.dirname(bd))
+            cf = os.path.join(bd, "notify_cancel.json")
+            out_target = os.path.join(self.tmp.name, "cancel_outside_%s.json" % bad_kind)
+            if bad_kind == "corrupt":
+                with open(cf, "w") as f:
+                    f.write("{corrupt")
+            elif bad_kind == "malformed":
+                with open(cf, "w") as f:
+                    json.dump({"unexpected": 1}, f)
+            else:
+                with open(out_target, "w") as f:
+                    json.dump({"session": sess_a, "epoch": 1}, f)
+                os.symlink(out_target, cf)
+
+            p = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "cancel-notify", sess_c, "1"],
+                env=b_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p.returncode, 1, bad_kind)
+            self.assertEqual(json.loads(p.stdout)["error"], "notify cancel failed", bad_kind)
+            if bad_kind == "symlink":
+                self.assertTrue(os.path.islink(cf))
+                with open(out_target) as f:
+                    self.assertEqual(json.load(f), {"session": sess_a, "epoch": 1})
+            elif bad_kind == "corrupt":
+                with open(cf) as f:
+                    self.assertEqual(f.read(), "{corrupt")
+            else:
+                with open(cf) as f:
+                    self.assertEqual(json.load(f), {"unexpected": 1})
+
+        # 4. Unsafe lockfile (symlink, dir, FIFO, world-writable) + lock timeout deadline.
+        for lock_kind in ("symlink", "dir", "fifo", "mode0666"):
+            ld = self._mkdir700("bad_lock_%s" % lock_kind, "omarchy-seerr")
+            self._set_state_dir(ld)
+            l_env = dict(base_env, XDG_STATE_HOME=os.path.dirname(ld))
+            lp = os.path.join(ld, poll.NOTIFY_CANCEL_LOCK)
+            victim = os.path.join(self.tmp.name, "lock_victim_%s" % lock_kind)
+            if lock_kind == "symlink":
+                with open(victim, "w") as f:
+                    f.write("keep me")
+                os.symlink(victim, lp)
+            elif lock_kind == "dir":
+                os.makedirs(lp, mode=0o700)
+            elif lock_kind == "fifo":
+                os.mkfifo(lp, 0o600)
+            else:
+                fd_w = os.open(lp, os.O_WRONLY | os.O_CREAT, 0o666)
+                os.close(fd_w)
+                os.chmod(lp, 0o666)
+
+            p = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "cancel-notify", sess_c, "1"],
+                env=l_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p.returncode, 1, lock_kind)
+            self.assertEqual(json.loads(p.stdout)["error"], "notify cancel failed", lock_kind)
+            self.assertTrue(poll._is_notify_cancelled(sess_c, 0), lock_kind)
+            if lock_kind == "symlink":
+                with open(victim) as f:
+                    self.assertEqual(f.read(), "keep me")
+
+        dl_dir = self._mkdir700("lock_deadline_state", "omarchy-seerr")
+        self._set_state_dir(dl_dir)
+        dl_lock = os.path.join(dl_dir, poll.NOTIFY_CANCEL_LOCK)
+        hfd = os.open(dl_lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(hfd, fcntl.LOCK_EX)
+            orig_notify_dl = poll.NOTIFY_DEADLINE_SEC
+            poll.NOTIFY_DEADLINE_SEC = 0.2
+            t0 = time.monotonic()
+            buf_dl = io.StringIO()
+            dl_code = None
+            try:
+                with contextlib.redirect_stdout(buf_dl):
+                    try:
+                        poll.cancel_notify(sess_c, "1")
+                    except SystemExit as e:
+                        dl_code = e.code
+            finally:
+                poll.NOTIFY_DEADLINE_SEC = orig_notify_dl
+            elapsed = time.monotonic() - t0
+            self.assertEqual(dl_code, 1)
+            self.assertLess(elapsed, 1.0)
+            self.assertEqual(json.loads(buf_dl.getvalue().strip())["error"], "notify cancel failed")
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+        finally:
+            try:
+                fcntl.flock(hfd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(hfd)
+
+        # 5. True MRU ordering + active-staged-session preservation at MAX_CANCEL_SESSIONS cap.
+        mru_dir = self._mkdir700("mru_cancel_state", "omarchy-seerr")
+        self._set_state_dir(mru_dir)
+        s1, s2, s3, s4, s5 = sessions[:5]
+        orig_cap = poll.MAX_CANCEL_SESSIONS
+        poll.MAX_CANCEL_SESSIONS = 3
+        try:
+            def _call_cancel(sess_arg, ep_arg):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        poll.cancel_notify(sess_arg, ep_arg)
+                    except SystemExit as e:
+                        self.assertEqual(e.code, 0)
+
+            for args in ((s1, "1"), (s2, "1"), (s3, "1"), (s1, "2"), (s4, "1")):
+                _call_cancel(*args)
+            with open(poll.NOTIFY_CANCEL_FILE) as f:
+                mru_data = json.load(f)
+            self.assertEqual(list(mru_data["sessions"].keys()), [s3, s1, s4])
+            self.assertEqual(mru_data["sessions"][s1], 2)
+
+            # Active staged delivery prevents eviction even past MAX_CANCEL_SESSIONS.
+            os.unlink(poll.NOTIFY_CANCEL_FILE)
+            _call_cancel(s2, "0")
+            tok_s2 = poll._stage_notify_payload(s2, 1, ["keep active session opt-out"])
+            self.assertRegex(tok_s2, r"^[0-9a-f]{32}$")
+            for args in ((s3, "1"), (s4, "1"), (s5, "1")):
+                _call_cancel(*args)
+            with open(poll.NOTIFY_CANCEL_FILE) as f:
+                act_data = json.load(f)
+            self.assertIn(s2, act_data["sessions"])
+            self.assertEqual(len(act_data["sessions"]), 3)
+        finally:
+            poll.MAX_CANCEL_SESSIONS = orig_cap
+
+        # 6. backend.sh poll ignores inherited NOTIFY=1 / STAGE_NOTIFY=1 env vars.
+        env_iso_dir = self._mkdir700("env_iso_state", "omarchy-seerr")
+        self._set_state_dir(env_iso_dir)
+        poll.save_json(poll.SEEN_FILE, [])
+
+        class PendingOnceHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v1/request/count":
+                    _send_json(self, 200, {"pending": 1})
+                elif self.path.startswith("/api/v1/request?"):
+                    _send_json(self, 200, {
+                        "results": [{
+                            "id": 77,
+                            "type": "movie",
+                            "createdAt": "2026-10-01T00:00:00.000Z",
+                            "media": {"tmdbId": 500, "mediaType": "movie"},
+                            "requestedBy": {"displayName": "user1"},
+                        }]
+                    })
+                elif self.path == "/api/v1/movie/500":
+                    _send_json(self, 200, {"title": "Env Test Film", "releaseDate": "2026-01-01"})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv_env, port_env = _start_tls_http_server(PendingOnceHandler, self._cert, self._key)
+        cfg_env = os.path.join(self.tmp.name, "env_iso_cfg.json")
+        with open(cfg_env, "w") as f:
+            json.dump({"url": "https://127.0.0.1:%d" % port_env, "api_key": "k-env"}, f)
+        sock_env = os.path.join(self.tmp.name, "dbus_env_iso.sock")
+        dse, dte, rec_env, _ = self._start_fake_dbus(sock_env)
+        try:
+            leaked_env = dict(
+                os.environ,
+                XDG_STATE_HOME=os.path.dirname(env_iso_dir),
+                OMARCHY_SEERR_CONFIG=cfg_env,
+                DBUS_SESSION_BUS_ADDRESS="unix:path=" + sock_env,
+                NOTIFY="1",
+                STAGE_NOTIFY="1",
+                NOTIFY_SESSION=sess_a,
+                NOTIFY_EPOCH="0",
+            )
+            p_env = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=leaked_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(p_env.returncode, 0, p_env.stderr)
+            res_env = json.loads(p_env.stdout.strip())
+            self.assertTrue(res_env["ok"])
+            self.assertNotIn("notify_token", res_env)
+            self.assertEqual(rec_env, [])
+        finally:
+            dse.close()
+            dte.join(timeout=2)
+            srv_env.shutdown()
+            srv_env.server_close()
+
     def test_web_base_poster_fields_titles_cap_and_seen_hardening(self):
         # _validate_web_base unit checks (https:// only; plain HTTP rejected even on loopback)
         self.assertEqual(poll._validate_web_base("https://seerr.example.com/"), "https://seerr.example.com")
@@ -2159,6 +2522,7 @@ class HardeningTests(unittest.TestCase):
             "svc.notifyOnNew && svc.pollNotifyEpoch === svc.notifyEpoch",
             "notifyProc.running = false",
             "notifyWatchdog",
+            "cancelWatchdog",
         ):
             self.assertIn(present_svc, svc_src)
 
@@ -2209,6 +2573,7 @@ class HardeningTests(unittest.TestCase):
         self.assertIn("showPosters", readme)
         self.assertIn("pending_notify.<hash>.json", readme)
         self.assertIn("notify_cancel.json", readme)
+        self.assertIn(".notify_cancel.lock", readme)
         self.assertIn("notify cancel failed", readme)
         self.assertNotIn("./backend.sh approve", readme)
         self.assertNotIn("./backend.sh decline", readme)

@@ -77,6 +77,7 @@ Item {
   Component.onDestruction: {
     pollWatchdog.stop()
     notifyWatchdog.stop()
+    cancelWatchdog.stop()
     if (poll.running) poll.running = false
     if (notifyProc.running) notifyProc.running = false
   }
@@ -163,6 +164,16 @@ Item {
     repeat: false
     onTriggered: {
       if (notifyProc.running) notifyProc.running = false
+    }
+  }
+
+  Timer {
+    id: cancelWatchdog
+    interval: svc.notifyTimeoutMs
+    running: false
+    repeat: false
+    onTriggered: {
+      if (cancelProc.running) cancelProc.running = false
     }
   }
 
@@ -267,9 +278,12 @@ Item {
     id: cancelProc
     running: false
     onRunningChanged: {
-      if (!running && svc.cancelQueued) {
-        svc.cancelQueued = false
-        Qt.callLater(svc.runCancelNotify)
+      if (!running) {
+        cancelWatchdog.stop()
+        if (svc.cancelQueued) {
+          svc.cancelQueued = false
+          Qt.callLater(svc.runCancelNotify)
+        }
       }
     }
   }
@@ -306,6 +320,7 @@ Item {
       svc.notifySession,
       String(ep)
     ]
+    cancelWatchdog.restart()
     cancelProc.running = true
   }
 

@@ -180,9 +180,13 @@ burst:
    staged deliveries.
 3. Turning `notifyOnNew` off increments `notifyEpoch`, records `optOutEpoch`,
    clears any queued token, terminates an active `notifyProc` (`SIGTERM`), and
-   runs `backend.sh cancel-notify <session> <optOutEpoch>` to persist
-   `notify_cancel.json` (surfacing `notify cancel failed` with non-zero exit if
-   the opt-out marker cannot be persisted) and prune staged deliveries matching
+   runs `backend.sh cancel-notify <session> <optOutEpoch>` (bounded by a 20s
+   `cancelWatchdog` in `SeerrService.qml`) to serialize the `notify_cancel.json`
+   read, monotonic merge, and atomic write under `fcntl.flock(..., LOCK_EX)` on
+   `.notify_cancel.lock` (`0600`, `O_NOFOLLOW`, owner/regular verified, bounded by
+   `NOTIFY_DEADLINE_SEC`), surfacing `notify cancel failed` with non-zero exit if
+   the marker or lockfile cannot be verified or persisted rather than
+   overwriting unreadable state, and pruning staged deliveries matching
    `(session, <= optOutEpoch)` without discarding other sessions or newer epochs.
 4. `dispatch-notify` and `cancel-notify` run in `backend.sh` *before* loading
    `config.json`, so they never read config files or receive `SEERR_API_KEY`.
@@ -190,7 +194,8 @@ burst:
    staged file via an in-directory `os.rename()` to a unique `.claim` name
    (so concurrent workers cannot duplicate or discard each other's deliveries),
    verifies the bound `token`, `session`, and `epoch` inside the payload, and
-   re-checks live opt-out state fail-closed before D-Bus connect and before
+   re-checks live opt-out state (synchronized via `LOCK_SH` on
+   `.notify_cancel.lock`, fail-closed) before D-Bus connect and before
    every individual `Notify` socket send (propagating `NotifyCancelled` /
    `PollTimeout` straight out of preference reads so cancellation is never
    swallowed).

@@ -23,6 +23,7 @@ the public edge while at home. This plugin is strictly read-only (GET-only);
 reviewing, approving, or declining requests happens in Seerr's web UI.
 """
 
+import fcntl
 import hashlib
 import html
 import http.client
@@ -62,6 +63,7 @@ SEEN_FILE = os.path.join(STATE_DIR, "seen.json")
 TITLES_FILE = os.path.join(STATE_DIR, "titles.json")
 ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
 NOTIFY_CANCEL_FILE = os.path.join(STATE_DIR, "notify_cancel.json")
+NOTIFY_CANCEL_LOCK = ".notify_cancel.lock"
 
 # Long enough that moving around the house does not thrash the choice, short
 # enough that coming home restores the LAN path without intervention.
@@ -100,7 +102,7 @@ MAX_NOTIFY_BODY_LEN = 300
 MAX_DBUS_LINE_BYTES = 4096
 MAX_DBUS_MSG_BYTES = 64 * 1024
 MAX_DBUS_SKIP_MSGS = 64
-MAX_CANCEL_SESSIONS = 16
+MAX_CANCEL_SESSIONS = 256
 MAX_STAGED_SCAN = 128
 
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
@@ -405,7 +407,7 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     """Verified HTTPS connection enforcing one monotonic deadline across DNS,
     TCP connect, TLS handshake, request send, response headers, and body reads."""
 
-    def connect(self):
+    def connect(self, should_continue=None):
         if self._tunnel_host:
             raise EndpointRefused("https proxy tunnel is not allowed")
         base_tmo = None if self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else self.timeout
@@ -920,21 +922,11 @@ def load_json(path, default):
         return default
 
 
-def save_json(path, data):
-    """Write via a temp file so a crash mid-write cannot leave unparseable state
-    that would re-notify the whole queue on the next run.
-
-    The temp name is random and created with O_EXCL, so a file already sitting
-    at that name is a failure rather than something to write through; O_NOFOLLOW
-    means a symlink there is never followed. Returns True on success, False
-    otherwise.
-    """
-    name = os.path.basename(path)
-    dfd = None
+def _save_json_at(dfd, name, data):
+    """Atomically write and fsync JSON inside an already-verified directory fd."""
     fd = None
     tmp = None
     try:
-        dfd = _state_dir_fd(create=True)
         tmp = ".%s.%s.tmp" % (name, os.urandom(8).hex())
         fd = os.open(
             tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd
@@ -947,23 +939,44 @@ def save_json(path, data):
             os.fsync(f.fileno())
         os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = None
-        return True
-    except (NotifyCancelled, PollTimeout):
-        raise
-    except Exception:
-        return False  # state is a convenience; losing it must never break the poll
+        try:
+            os.fsync(dfd)
+        except OSError:
+            pass
     finally:
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+
+
+def save_json(path, data):
+    """Write via a temp file so a crash mid-write cannot leave unparseable state
+    that would re-notify the whole queue on the next run.
+
+    The temp name is random and created with O_EXCL, so a file already sitting
+    at that name is a failure rather than something to write through; O_NOFOLLOW
+    means a symlink there is never followed. Returns True on success, False
+    otherwise.
+    """
+    name = os.path.basename(path)
+    dfd = None
+    try:
+        dfd = _state_dir_fd(create=True)
+        _save_json_at(dfd, name, data)
+        return True
+    except (NotifyCancelled, PollTimeout):
+        raise
+    except Exception:
+        return False  # state is a convenience; losing it must never break the poll
+    finally:
         if dfd is not None:
-            if tmp is not None:
-                try:
-                    os.unlink(tmp, dir_fd=dfd)
-                except OSError:
-                    pass
             os.close(dfd)
 
 
@@ -1139,6 +1152,53 @@ def _parse_notify_epoch(val):
     return n if 0 <= n <= (1 << 53) else None
 
 
+def _open_cancel_lock(dfd, create):
+    """Open NOTIFY_CANCEL_LOCK inside verified dfd without following symlinks or FIFOs."""
+    flags = (os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW) if create else (os.O_RDONLY | os.O_NOFOLLOW)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    lfd = os.open(NOTIFY_CANCEL_LOCK, flags, 0o600, dir_fd=dfd)
+    try:
+        st = os.fstat(lfd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("notify cancel lock is not regular")
+        if st.st_uid != os.getuid():
+            raise PermissionError("notify cancel lock is not ours")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError("notify cancel lock is writable by others")
+    except BaseException:
+        try:
+            os.close(lfd)
+        except OSError:
+            pass
+        raise
+    return lfd
+
+
+def _flock_with_deadline(lfd, op, check_abort=False):
+    """Acquire fcntl.flock(op) with polling bounded by _remaining() and optional abort check."""
+    delay = 0.002
+    while True:
+        if check_abort and _notify_aborted:
+            raise NotifyCancelled("cancelled")
+        rem = _remaining()
+        if rem is not None and rem <= 0:
+            raise PollTimeout("poll timed out")
+        try:
+            fcntl.flock(lfd, op | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if check_abort and _notify_aborted:
+                raise NotifyCancelled("cancelled")
+            rem = _remaining()
+            if rem is not None and rem <= 0:
+                raise PollTimeout("poll timed out")
+            sleep_for = delay if rem is None else min(delay, rem)
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            delay = min(delay * 2.0, 0.02)
+
+
 def _parse_cancel_state(data):
     """Parse validated session -> max-cancelled-epoch map, or None if malformed."""
     if not isinstance(data, dict):
@@ -1162,7 +1222,7 @@ def _parse_cancel_state(data):
         prev = sessions.get(s)
         if prev is None or e > prev:
             sessions[s] = e
-    if not sessions:
+    if not sessions or len(sessions) > MAX_CANCEL_SESSIONS:
         return None
     return sessions
 
@@ -1173,7 +1233,23 @@ def _is_notify_cancelled(session, epoch):
         raise NotifyCancelled("cancelled")
     if session is None or epoch is None:
         return True
+    dfd = None
+    lfd = None
+    locked = False
     try:
+        try:
+            dfd = _state_dir_fd(create=False)
+        except FileNotFoundError:
+            if _notify_aborted:
+                raise NotifyCancelled("cancelled")
+            return False
+        try:
+            lfd = _open_cancel_lock(dfd, create=False)
+        except FileNotFoundError:
+            lfd = None
+        if lfd is not None:
+            _flock_with_deadline(lfd, fcntl.LOCK_SH, check_abort=True)
+            locked = True
         data = _load_json_strict(NOTIFY_CANCEL_FILE)
     except FileNotFoundError:
         if _notify_aborted:
@@ -1182,11 +1258,27 @@ def _is_notify_cancelled(session, epoch):
     except (NotifyCancelled, PollTimeout):
         raise
     except Exception:
-        # Unreadable, symlinked, unsafe, or corrupted opt-out state: fail closed
-        # so private request details are never sent when preference cannot be verified.
+        # Unreadable, symlinked, unsafe, or corrupted opt-out or lock state: fail
+        # closed so private request details are never sent when preference cannot be verified.
         if _notify_aborted:
             raise NotifyCancelled("cancelled")
         return True
+    finally:
+        if lfd is not None:
+            if locked:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
     if _notify_aborted:
         raise NotifyCancelled("cancelled")
     sessions = _parse_cancel_state(data)
@@ -1284,65 +1376,99 @@ def _claim_staged_notify(token, session, epoch):
                 pass
 
 
-def _prune_staged_notify(cancel_session=None, cancel_epoch=None):
-    """Best-effort bounded cleanup of expired or cancelled staged notification files.
+def _active_staged_sessions_at(dfd):
+    """Return bounded set of session IDs with unexpired staged deliveries in dfd."""
+    active = set()
+    try:
+        names = os.listdir(dfd)
+    except OSError:
+        return active
+    now = time.time()
+    scanned = 0
+    for name in names:
+        if not _STAGED_NOTIFY_RE.fullmatch(name):
+            continue
+        scanned += 1
+        if scanned > MAX_STAGED_SCAN:
+            break
+        try:
+            payload = _read_json_at(dfd, name)
+        except (NotifyCancelled, PollTimeout):
+            raise
+        except Exception:
+            continue
+        if _is_staged_expired(payload, now):
+            continue
+        s = _parse_notify_session(payload.get("session"))
+        if s is not None:
+            active.add(s)
+    return active
+
+
+def _prune_staged_notify_at(dfd, cancel_session=None, cancel_epoch=None):
+    """Bounded cleanup of expired or cancelled staged notification files inside dfd.
 
     Never removes valid, unexpired staged files belonging to another session or
     a newer epoch.
     """
-    dfd = None
-    try:
-        dfd = _state_dir_fd(create=False)
-        names = os.listdir(dfd)
-        now = time.time()
-        scanned = 0
-        for name in names:
-            if _STAGED_CLAIM_RE.fullmatch(name):
-                scanned += 1
-                if scanned > MAX_STAGED_SCAN:
-                    break
-                try:
-                    st = os.lstat(name, dir_fd=dfd)
-                    if stat.S_ISREG(st.st_mode) and (now - st.st_mtime) > (PENDING_NOTIFY_TTL_SEC + 5.0):
-                        os.unlink(name, dir_fd=dfd)
-                except OSError:
-                    pass
-                continue
-            if not _STAGED_NOTIFY_RE.fullmatch(name):
-                continue
+    names = os.listdir(dfd)
+    now = time.time()
+    scanned = 0
+    for name in names:
+        if _STAGED_CLAIM_RE.fullmatch(name):
             scanned += 1
             if scanned > MAX_STAGED_SCAN:
                 break
-            should_remove = False
             try:
-                payload = _read_json_at(dfd, name)
-            except FileNotFoundError:
-                continue
-            except (NotifyCancelled, PollTimeout):
-                raise
-            except Exception:
-                try:
-                    st = os.lstat(name, dir_fd=dfd)
-                    if (now - st.st_mtime) > (PENDING_NOTIFY_TTL_SEC + 5.0):
-                        should_remove = True
-                except OSError:
-                    pass
-            else:
-                if _is_staged_expired(payload, now):
-                    should_remove = True
-                elif (
-                    cancel_session is not None
-                    and cancel_epoch is not None
-                    and payload.get("session") == cancel_session
-                ):
-                    staged_ep = _parse_notify_epoch(payload.get("epoch"))
-                    if staged_ep is not None and staged_ep <= cancel_epoch:
-                        should_remove = True
-            if should_remove:
-                try:
+                st = os.lstat(name, dir_fd=dfd)
+                if stat.S_ISREG(st.st_mode) and (now - st.st_mtime) > (PENDING_NOTIFY_TTL_SEC + 5.0):
                     os.unlink(name, dir_fd=dfd)
-                except OSError:
-                    pass
+            except OSError:
+                pass
+            continue
+        if not _STAGED_NOTIFY_RE.fullmatch(name):
+            continue
+        scanned += 1
+        if scanned > MAX_STAGED_SCAN:
+            break
+        should_remove = False
+        try:
+            payload = _read_json_at(dfd, name)
+        except FileNotFoundError:
+            continue
+        except (NotifyCancelled, PollTimeout):
+            raise
+        except Exception:
+            try:
+                st = os.lstat(name, dir_fd=dfd)
+                if (now - st.st_mtime) > (PENDING_NOTIFY_TTL_SEC + 5.0):
+                    should_remove = True
+            except OSError:
+                pass
+        else:
+            if _is_staged_expired(payload, now):
+                should_remove = True
+            elif (
+                cancel_session is not None
+                and cancel_epoch is not None
+                and payload.get("session") == cancel_session
+            ):
+                staged_ep = _parse_notify_epoch(payload.get("epoch"))
+                if staged_ep is not None and staged_ep <= cancel_epoch:
+                    should_remove = True
+        if should_remove:
+            try:
+                os.unlink(name, dir_fd=dfd)
+            except OSError:
+                pass
+
+
+def _prune_staged_notify(cancel_session=None, cancel_epoch=None):
+    """Best-effort bounded cleanup of expired or cancelled staged notification files."""
+    dfd = None
+    try:
+        dfd = _state_dir_fd(create=False)
+        _prune_staged_notify_at(dfd, cancel_session=cancel_session, cancel_epoch=cancel_epoch)
     except (NotifyCancelled, PollTimeout):
         raise
     except Exception:
@@ -1670,7 +1796,7 @@ class _DbusNotifier:
         _pid, peer_uid, _gid = struct.unpack("iII", cred)
         return peer_uid == os.geteuid()
 
-    def connect(self):
+    def connect(self, should_continue=None):
         if not hasattr(socket, "AF_UNIX"):
             return False
         call_deadline = time.monotonic() + NOTIFY_TIMEOUT
@@ -1722,6 +1848,8 @@ class _DbusNotifier:
                     except OSError:
                         pass
                 self.close()
+                if should_continue is not None:
+                    raise
                 return False
             except (OSError, EOFError, ValueError):
                 if sock is not None:
@@ -1789,7 +1917,7 @@ def notify_bodies(bodies, should_continue=None):
     try:
         if should_continue is not None and not should_continue():
             return 0
-        if not notifier.connect():
+        if not notifier.connect(should_continue=should_continue):
             return 0
         for body in bodies[:MAX_NOTIFICATIONS]:
             if not isinstance(body, str) or not body:
@@ -1816,43 +1944,84 @@ def notify(items, should_continue=None):
 
 
 def cancel_notify(session_raw, epoch_raw):
-    """Persist opt-out epoch and remove matching staged notification deliveries."""
+    """Persist opt-out epoch (serialized across helpers) and prune matching staged deliveries."""
     session = _parse_notify_session(session_raw)
     epoch = _parse_notify_epoch(epoch_raw)
     if session is None or epoch is None:
         die("invalid notify cancel")
 
-    sessions = {}
+    _start_deadline(NOTIFY_DEADLINE_SEC)
+    dfd = None
+    lfd = None
+    locked = False
+    persisted = False
     try:
-        existing = _load_json_strict(NOTIFY_CANCEL_FILE)
-    except FileNotFoundError:
-        existing = None
-    except (NotifyCancelled, PollTimeout):
-        raise
-    except Exception:
-        existing = None
+        dfd = _state_dir_fd(create=True)
+        lfd = _open_cancel_lock(dfd, create=True)
+        _flock_with_deadline(lfd, fcntl.LOCK_EX, check_abort=False)
+        locked = True
 
-    if existing is not None:
-        parsed = _parse_cancel_state(existing)
-        if parsed is not None:
+        cancel_name = os.path.basename(NOTIFY_CANCEL_FILE)
+        try:
+            existing = _read_json_at(dfd, cancel_name)
+        except FileNotFoundError:
+            sessions = {}
+        else:
+            parsed = _parse_cancel_state(existing)
+            if parsed is None:
+                raise ValueError("malformed notify cancel state")
             sessions = parsed
-    prev_epoch = sessions.get(session)
-    if prev_epoch is not None and prev_epoch > epoch:
-        epoch = prev_epoch
-    sessions[session] = epoch
-    if len(sessions) > MAX_CANCEL_SESSIONS:
-        kept = {session: epoch}
-        for k in list(sessions.keys())[-(MAX_CANCEL_SESSIONS - 1):]:
-            if k != session:
-                kept[k] = sessions[k]
-        sessions = kept
 
-    marker = {"session": session, "epoch": epoch, "sessions": sessions}
-    if not save_json(NOTIFY_CANCEL_FILE, marker):
-        die("notify cancel failed")
+        prev_epoch = sessions.get(session)
+        if prev_epoch is not None and prev_epoch > epoch:
+            epoch = prev_epoch
 
-    _prune_staged_notify(cancel_session=session, cancel_epoch=epoch)
-    _disarm_alarm()
+        sessions.pop(session, None)
+        sessions[session] = epoch
+
+        if len(sessions) > MAX_CANCEL_SESSIONS:
+            other_keys = [k for k in sessions if k != session]
+            active = _active_staged_sessions_at(dfd)
+            active_keys = [k for k in other_keys if k in active]
+            inactive_keys = [k for k in other_keys if k not in active]
+            limit = MAX_CANCEL_SESSIONS - 1
+            chosen = set(active_keys[-limit:] if limit > 0 else [])
+            rem_slots = limit - len(chosen)
+            if rem_slots > 0:
+                chosen.update(inactive_keys[-rem_slots:])
+            kept = {k: sessions[k] for k in other_keys if k in chosen}
+            kept[session] = epoch
+            sessions = kept
+
+        marker = {"session": session, "epoch": epoch, "sessions": sessions}
+        _save_json_at(dfd, cancel_name, marker)
+        persisted = True
+
+        try:
+            _prune_staged_notify_at(dfd, cancel_session=session, cancel_epoch=epoch)
+        except (PollTimeout, Exception):
+            pass
+    except (PollTimeout, Exception):
+        if not persisted:
+            die("notify cancel failed")
+    finally:
+        if lfd is not None:
+            if locked:
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        _disarm_alarm()
+
     print(json.dumps({"ok": True}))
     sys.exit(0)
 

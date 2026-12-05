@@ -21,6 +21,10 @@ set -uo pipefail
 
 CFG="${OMARCHY_SEERR_CONFIG:-$HOME/.config/omarchy-seerr/config.json}"
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NOTIFY=0
+STAGE_NOTIFY=0
+NOTIFY_SESSION=""
+NOTIFY_EPOCH=""
 
 fail() { printf '{"ok":false,"error":"%s","pending":0,"requests":[]}\n' "$1"; exit 1; }
 

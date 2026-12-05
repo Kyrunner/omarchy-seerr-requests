@@ -143,6 +143,24 @@ PY
 check "_unlink_state_file deletes regular state file inside safe dir" \
   "absent" "$([ -e "$WORK/real/omarchy-seerr/$STAGED_NAME" ] && echo present || echo absent)"
 
+# Planted symlink at .notify_cancel.lock and symlinked state root for cancel-notify
+rm -rf "$XDG_STATE_HOME"; mkdir -p "$STATE"
+printf 'lock victim contents\n' > "$WORK/lock_victim"
+ln -s "$WORK/lock_victim" "$STATE/.notify_cancel.lock"
+OMARCHY_SEERR_CONFIG=/no/such/cfg.json bash "$PLUGIN/backend.sh" cancel-notify abcdef0123456789abcdef0123456789 1 >/dev/null 2>&1
+check "cancel-notify fails on planted .notify_cancel.lock symlink" \
+  "0" "$([ "$?" -ne 0 ] && echo 0 || echo 1)"
+check "planted .notify_cancel.lock symlink target untouched" \
+  "lock victim contents" "$(cat "$WORK/lock_victim")"
+check "planted .notify_cancel.lock symlink leaves cancel marker absent" \
+  "absent" "$([ -e "$STATE/notify_cancel.json" ] && echo present || echo absent)"
+
+XDG_STATE_HOME="$WORK/linked" OMARCHY_SEERR_CONFIG=/no/such/cfg.json bash "$PLUGIN/backend.sh" cancel-notify abcdef0123456789abcdef0123456789 1 >/dev/null 2>&1
+check "symlinked state root is refused by cancel-notify" \
+  "0" "$([ "$?" -ne 0 ] && echo 0 || echo 1)"
+check "symlinked state root creates no cancel lock or marker" \
+  "absent" "$([ -e "$WORK/real/omarchy-seerr/.notify_cancel.lock" ] || [ -e "$WORK/real/omarchy-seerr/notify_cancel.json" ] && echo present || echo absent)"
+
 # ---------------------------------------------------------------- 7. symlink higher up
 # Not just the last parent: a symlink two levels above the state dir.
 rm -rf "$WORK/up"; mkdir -p "$WORK/up/realdir/state"
