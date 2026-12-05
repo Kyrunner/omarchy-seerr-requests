@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ky.seerr-requests",
   "name": "Seerr Requests",
-  "version": "0.3.20",
+  "version": "0.3.21",
   "author": "ky",
   "license": "MIT",
   "description": "Seerr requests awaiting approval: notifies on arrival and opens requests in Seerr to review.",
