@@ -9,6 +9,7 @@
 #   backend.sh --stage-notify <sess> <ep>   poll and stage newly pending notifications if opted in
 #   backend.sh dispatch-notify <tok> <sess> <ep>  deliver staged notifications over session D-Bus if still opted in
 #   backend.sh cancel-notify <sess> <ep>    invalidate any staged notification delivery for opt-out
+#   backend.sh fetch-posters                fetch & validate bounded local poster thumbnails for pending queue
 #   backend.sh --notify                     one-shot CLI poll + immediate session D-Bus notification
 #
 #   {"ok":true,"pending":2,"requests":[{...}],"endpoint":"lan"}
@@ -47,8 +48,8 @@ _exec_py() {
   fi
 }
 
-# Handle local notification lifecycle subcommands BEFORE reading config.json so
-# dispatch-notify / cancel-notify never access SEERR_API_KEY or network config.
+# Handle local notification lifecycle and poster cache subcommands BEFORE reading
+# config.json so they never access SEERR_API_KEY or Seerr network config.
 case "${1:-poll}" in
   cancel-notify)
     [ "$#" -eq 3 ] || fail "unknown command"
@@ -59,6 +60,11 @@ case "${1:-poll}" in
     [ "$#" -eq 4 ] || fail "unknown command"
     unset SEERR_API_KEY SEERR_URL SEERR_PUBLIC_URL SEERR_WEB_BASE SEERR_NOTIFY SEERR_STAGE_NOTIFY SEERR_NOTIFY_SESSION SEERR_NOTIFY_EPOCH
     _exec_py dispatch-notify "$2" "$3" "$4"
+    ;;
+  fetch-posters)
+    [ "$#" -eq 1 ] || fail "unknown command"
+    unset SEERR_API_KEY SEERR_URL SEERR_PUBLIC_URL SEERR_WEB_BASE SEERR_NOTIFY SEERR_STAGE_NOTIFY SEERR_NOTIFY_SESSION SEERR_NOTIFY_EPOCH
+    _exec_py fetch-posters
     ;;
 esac
 

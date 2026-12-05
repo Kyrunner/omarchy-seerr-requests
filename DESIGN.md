@@ -136,7 +136,26 @@ sanitized and length-capped in both `poll.py` and `SeerrService.qml`. `Panel.qml
 does not instantiate request delegates or poster `Image` elements while the
 popup is closed (`root.opened === false`), and fetching poster thumbnails from
 `https://image.tmdb.org` is opt-in (`showPosters`, default `false`) so
-background polls and default popup opens send zero requests to TMDB.
+background polls and default popup opens send zero requests to TMDB. When
+`showPosters` is enabled and the popup is open, `SeerrService.qml` invokes
+`backend.sh fetch-posters` (pre-config, without `SEERR_API_KEY`, reading the
+pending poster list from `0600` `pending_posters.json` so media identifiers
+never appear in `argv`), which fetches `w185` images over verified HTTPS (no
+proxies, no redirects, allowed `Content-Type` and `identity`
+`Content-Encoding`, `12s` deadline, `4s` per-poster timeout, `SIGTERM`
+cancellation) with a hard `256 KiB` byte cap, strict pure-Python JPEG/PNG/WebP
+sanitization (bounded PNG `IDAT` zlib decompression, stripping all
+EXIF/ICC/comment/ancillary metadata, rejecting animated PNG/WebP, SVG, and GIF,
+and `<= 1024×1024` / `<= 512K` pixel caps), and atomic `0600` writes of the
+sanitized bytes into `~/.local/state/omarchy-seerr/posters/` (capped at 100
+files and `16 MiB` total via LRU eviction, re-verified verbatim on read).
+`backend.sh fetch-posters` returns `{ok, posters, failed, complete}` so
+`SeerrService.qml` records failed URLs, runs bounded continuation passes (up to
+`maxPosterPasses: 4`) only when cut short by deadline, and clears
+in-memory `posterFiles` when the popup closes or opts out. `Panel.qml` only
+ever passes validated local cache `file://` URIs to `Image.source` (never remote
+`http://`/`https://` URLs), so Qt Quick never buffers unbounded CDN responses
+inside the shell process.
 
 Both the requested page size (`MAX_ITEMS = 50`) and the whole-operation
 monotonic deadline (`POLL_DEADLINE_SEC = 14.0`, backed by OS `SIGALRM`) are
@@ -146,9 +165,10 @@ resolution, TCP connect, TLS handshake, request send, response headers, response
 body, and desktop notification IPC (falling back to cached or `TMDB <id>` entries if detail
 lookups exhaust the budget), `backend.sh` wraps `poll.py` in `timeout
 --foreground -k 2 18` (emitting clean timeout JSON on exit 124/137 or `SIGTERM`),
-and `SeerrService.qml` enforces the same 50-item cap on rendered UI rows plus a
-20s `pollWatchdog` timer (with an `onExited` fallback and `refreshQueued` so a
-refresh requested mid-poll runs as soon as the active poll finishes).
+and `SeerrService.qml` enforces the same 50-item cap on rendered UI rows plus
+20s `pollWatchdog` / `notifyWatchdog` / `cancelWatchdog` / `posterWatchdog`
+timers (with an `onExited` fallback and `refreshQueued` so a refresh requested
+mid-poll runs as soon as the active poll finishes).
 
 ## Notifications
 

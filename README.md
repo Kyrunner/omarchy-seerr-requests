@@ -89,12 +89,25 @@ In the bar widget's settings (or `bar.layout` in `shell.json`):
 | `hideWhenEmpty` | true | Off keeps a dim widget in the bar at zero pending |
 | `showPosters` | false | Opt-in: fetch poster thumbnails from TMDB (`https://image.tmdb.org`) while the popup is open |
 
-**Poster privacy:** Background polls only talk to your configured Seerr server
-and never fetch posters while the popup is closed. Poster thumbnails are
-disabled by default (`showPosters: false`). Enabling `showPosters` causes the
-popup — only when open — to fetch `w185` poster images directly from TMDB
-(`https://image.tmdb.org/t/p/w185/...`), which sends the poster path for each
-displayed request and your client IP address to TMDB.
+**Poster privacy & memory safety:** Background polls only talk to your
+configured Seerr server and never fetch posters while the popup is closed.
+Poster thumbnails are disabled by default (`showPosters: false`). Enabling
+`showPosters` causes the popup — only when open — to run `backend.sh
+fetch-posters` out-of-process (without reading `config.json` or `api_key`, and
+aborting cleanly on `SIGTERM` when the popup closes or opts out, which also
+clears in-memory poster URIs) to fetch `w185` thumbnails from TMDB
+(`https://image.tmdb.org/t/p/w185/...`) over verified HTTPS (no proxies, no
+redirects, `12s` deadline), enforcing a `256 KiB` response byte cap, allowed
+`Content-Type`/`Content-Encoding`, and strict pure-Python JPEG/PNG/WebP image
+sanitization (bounded PNG `IDAT` zlib decompression, stripping all
+EXIF/ICC/comment/ancillary metadata chunks, rejecting animated PNG/WebP, SVG,
+and GIF, and `1024×1024` / `512K`-pixel caps) before caching sanitized `0600`
+bytes in `~/.local/state/omarchy-seerr/posters/`. QML `Image` only ever loads
+validated local cache files — never remote URLs — so Qt never buffers
+unbounded CDN responses in shell memory. Large initial batches resume safely
+via bounded continuation passes (`posters`/`failed`/`complete`). Enabling
+`showPosters` sends the poster path for each displayed request and your client
+IP address to TMDB.
 
 ## Dependencies
 
@@ -133,13 +146,14 @@ directly over SSH:
 Write commands (such as `approve` or `decline`) and unrecognized arguments are
 refused pre-network with `unknown command` — all request approvals and declines
 go through Seerr's web UI. Internally the widget uses `--stage-notify`,
-`dispatch-notify`, and `cancel-notify` (`dispatch-notify` and `cancel-notify`
-never read `config.json` or receive `api_key`). Failures are distinct on purpose
+`dispatch-notify`, `cancel-notify`, and `fetch-posters` (`dispatch-notify`,
+`cancel-notify`, and `fetch-posters` never read `config.json` or receive
+`api_key`). Failures are distinct on purpose
 — `not configured`, `bad config`, `unsafe config permissions`, `url must be https`, `public_url must be
 https`, `unreachable`, `auth failed`, `tls verify failed`, `invalid response`,
 `poll timed out`, `timed out`, `unknown command`, `invalid notify stage`,
 `invalid notify dispatch`, `invalid notify cancel`, `notify cancel failed`,
-`http 500` — because a dead
+`poster fetch failed`, `poster fetch timed out`, `http 500` — because a dead
 API key or broken server must never render as an empty queue.
 
 State lives in `~/.local/state/omarchy-seerr/`:
@@ -148,6 +162,15 @@ State lives in `~/.local/state/omarchy-seerr/`:
   current queue once.
 - `titles.json` — tmdbId → title/year/poster cache (capped at 500 entries). Safe
   to delete; it refills.
+- `pending_posters.json` — bounded list (`0600`, max 50 entries) of validated
+  poster paths for the current pending queue, read by `fetch-posters` without
+  exposing media identifiers in process arguments. Safe to delete; refills on
+  the next poll.
+- `posters/` — private (`0700`) local thumbnail cache (`0600` sanitized files,
+  capped at 100 entries / `16 MiB` total via LRU eviction and re-verified
+  verbatim on read, each `<= 256 KiB`, static stripped JPEG/PNG/WebP,
+  `<= 1024×1024` and `<= 512K` pixels) populated only when `showPosters` is
+  enabled and the popup is open. Safe to delete; refills on demand.
 - `endpoint.json` — remembers the LAN vs `public_url` choice for 10 minutes. Safe
   to delete; the next poll re-probes `url` first.
 - `pending_notify.<hash>.json` — transient staged notification file (`0600`,

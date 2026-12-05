@@ -27,7 +27,9 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, PLUGIN_DIR)
@@ -127,6 +129,12 @@ class HardeningTests(unittest.TestCase):
             "TITLES_FILE": poll.TITLES_FILE,
             "ENDPOINT_FILE": poll.ENDPOINT_FILE,
             "NOTIFY_CANCEL_FILE": poll.NOTIFY_CANCEL_FILE,
+            "PENDING_POSTERS_FILE": poll.PENDING_POSTERS_FILE,
+            "POSTER_FETCH_BASE": poll.POSTER_FETCH_BASE,
+            "POSTER_DEADLINE_SEC": poll.POSTER_DEADLINE_SEC,
+            "POSTER_TIMEOUT": poll.POSTER_TIMEOUT,
+            "MAX_POSTER_CACHE": poll.MAX_POSTER_CACHE,
+            "MAX_POSTER_CACHE_BYTES": poll.MAX_POSTER_CACHE_BYTES,
             "URL": poll.URL,
             "PUBLIC_URL": poll.PUBLIC_URL,
             "API_KEY": poll.API_KEY,
@@ -143,6 +151,7 @@ class HardeningTests(unittest.TestCase):
             "_chosen": poll._chosen,
             "_LAST_ENDPOINT": poll._LAST_ENDPOINT,
             "_notify_aborted": poll._notify_aborted,
+            "_poster_aborted": poll._poster_aborted,
             "argv": list(sys.argv),
         }
         self._set_state_dir(os.path.join(self.state_home, "omarchy-seerr"))
@@ -155,6 +164,7 @@ class HardeningTests(unittest.TestCase):
         poll._chosen = None
         poll._LAST_ENDPOINT = None
         poll._notify_aborted = False
+        poll._poster_aborted = False
         poll._start_deadline(None)
 
     def tearDown(self):
@@ -177,6 +187,7 @@ class HardeningTests(unittest.TestCase):
         poll.TITLES_FILE = os.path.join(state_dir, "titles.json")
         poll.ENDPOINT_FILE = os.path.join(state_dir, "endpoint.json")
         poll.NOTIFY_CANCEL_FILE = os.path.join(state_dir, "notify_cancel.json")
+        poll.PENDING_POSTERS_FILE = os.path.join(state_dir, "pending_posters.json")
 
     def _mkdir700(self, *parts):
         cur = self.tmp.name
@@ -2805,28 +2816,45 @@ class HardeningTests(unittest.TestCase):
         m_overrun = re.search(r"MAX_POLL_OVERRUN_MS\s*=\s*(\d+)", readiness_src)
         m_poll_tmo = re.search(r"readonly property int pollTimeoutMs:\s*(\d+)", svc_src)
         m_notify_tmo = re.search(r"readonly property int notifyTimeoutMs:\s*(\d+)", svc_src)
+        m_poster_tmo = re.search(r"readonly property int posterTimeoutMs:\s*(\d+)", svc_src)
         self.assertIsNotNone(m_overrun)
         self.assertIsNotNone(m_poll_tmo)
         self.assertIsNotNone(m_notify_tmo)
+        self.assertIsNotNone(m_poster_tmo)
         overrun = int(m_overrun.group(1))
         poll_tmo = int(m_poll_tmo.group(1))
         notify_tmo = int(m_notify_tmo.group(1))
+        poster_tmo = int(m_poster_tmo.group(1))
         self.assertGreaterEqual(overrun, 25000)
         self.assertGreater(overrun, poll_tmo)
         self.assertGreater(overrun, notify_tmo)
+        self.assertGreater(overrun, poster_tmo)
         self.assertGreater(poll_tmo, 18000)
         self.assertGreater(notify_tmo, 18000)
+        self.assertGreater(poster_tmo, 18000)
 
         self.assertNotIn('"--notify"', svc_src)
         for present_svc in (
             '"--stage-notify"',
             '"dispatch-notify"',
             '"cancel-notify"',
+            '"fetch-posters"',
             "onNotifyOnNewChanged",
+            "onPostersEnabledChanged",
             "svc.notifyOnNew && svc.pollNotifyEpoch === svc.notifyEpoch",
             "notifyProc.running = false",
+            "posterProc.running = false",
             "notifyWatchdog",
             "cancelWatchdog",
+            "posterWatchdog",
+            "posterFailed",
+            "posterSyncPasses",
+            "maxPosterPasses",
+            "svc.posterFiles = ({})",
+            "function cleanPosterFile(",
+            "function posterFileFor(",
+            "function markMissingPostersFailed(",
+            "function syncPosters(",
         ):
             self.assertIn(present_svc, svc_src)
 
@@ -2853,12 +2881,16 @@ class HardeningTests(unittest.TestCase):
         self.assertIn("visible: row.validWebUrl", panel_src)
         self.assertIn("Qt.openUrlExternally(modelData.web_url)", panel_src)
         self.assertIn("if (/^https:\\/\\//i.test(modelData.web_url))", panel_src)
-        # Posters must never be instantiated while the popup is closed and must be opt-in.
+        # Posters must never be fetched while the popup is closed, must be opt-in,
+        # and QML Image must ONLY load validated local cache files (never remote URLs).
+        self.assertIn("postersEnabled: root.opened && root.showPosters", panel_src)
         self.assertIn("model: root.opened ? seerr.requests : []", panel_src)
-        self.assertIn("active: root.opened && root.showPosters && row.validPoster", panel_src)
-        self.assertIn("source: (root.opened && root.showPosters && row.validPoster) ? modelData.poster : \"\"", panel_src)
+        self.assertIn("active: root.opened && root.showPosters && row.validPosterFile", panel_src)
+        self.assertIn("source: (root.opened && root.showPosters && row.validPosterFile) ? row.posterFile : \"\"", panel_src)
         self.assertIn("? !!root.settings.showPosters : false", panel_src)
         self.assertNotIn("source: row.validPoster ? modelData.poster", panel_src)
+        self.assertNotIn("? modelData.poster :", panel_src)
+        self.assertNotIn("https://image.tmdb.org", panel_src)
 
         with open(os.path.join(PLUGIN_DIR, "manifest.json")) as f:
             manifest = json.load(f)
@@ -2875,6 +2907,12 @@ class HardeningTests(unittest.TestCase):
             readme = f.read()
         self.assertIn("image.tmdb.org", readme)
         self.assertIn("showPosters", readme)
+        self.assertIn("fetch-posters", readme)
+        self.assertIn("pending_posters.json", readme)
+        self.assertIn("posters/", readme)
+        self.assertIn("256 KiB", readme)
+        self.assertIn("100 entries", readme)
+        self.assertIn("16 MiB", readme)
         self.assertIn("pending_notify.<hash>.json", readme)
         self.assertIn("notify_cancel.json", readme)
         self.assertIn(".notify_cancel.lock", readme)
@@ -2895,6 +2933,19 @@ const assert = require("node:assert/strict");
 assert.equal(cleanPoster("https://image.tmdb.org/t/p/w185/abc_12.jpg"), "https://image.tmdb.org/t/p/w185/abc_12.jpg");
 assert.equal(cleanPoster("https://image.tmdb.org/t/p/w185/../evil.jpg"), "");
 assert.equal(cleanPoster("https://evil.example/a.jpg"), "");
+const okCacheUri = "file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.jpg";
+assert.equal(cleanPosterFile(okCacheUri), okCacheUri);
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.png"), "file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.png");
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.webp"), "file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.webp");
+assert.equal(cleanPosterFile("https://image.tmdb.org/t/p/w185/abc_12.jpg"), "");
+assert.equal(cleanPosterFile("http://127.0.0.1/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.jpg"), "");
+assert.equal(cleanPosterFile("file:///etc/passwd"), "");
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.svg"), "");
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/../0123456789abcdef0123456789abcdef.jpg"), "");
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/%2e%2e/0123456789abcdef0123456789abcdef.jpg"), "");
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.jpg?x=1"), "");
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/0123456789abcdef0123456789abcdef.jpg#frag"), "");
+assert.equal(cleanPosterFile("file:///tmp/state/omarchy-seerr/posters/not-hex.jpg"), "");
 assert.equal(cleanWebUrl("https://seerr.example/movie/1"), "https://seerr.example/movie/1");
 assert.equal(cleanWebUrl("http://127.0.0.1:5055/movie/1"), "");
 assert.equal(cleanWebUrl("javascript:alert(1)"), "");
@@ -3123,6 +3174,608 @@ assert.equal(okItems[0].web_url, "https://seerr.example/movie/6");
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_poster_fetch_bounded_size_dimensions_tls_and_cache(self):
+        def _png_chunk(ctype, payload):
+            return (
+                struct.pack(">I4s", len(payload), ctype)
+                + payload
+                + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+            )
+
+        def _make_png(
+            w,
+            h,
+            *,
+            interlace=0,
+            bad_crc=False,
+            add_actl=False,
+            add_fctl=False,
+            extra_chunks=None,
+            zlib_bomb=False,
+            trailing=b"",
+        ):
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, interlace)
+            ihdr_chunk = _png_chunk(b"IHDR", ihdr)
+            if bad_crc:
+                ihdr_chunk = ihdr_chunk[:-1] + bytes([ihdr_chunk[-1] ^ 0xFF])
+            parts = [b"\x89PNG\r\n\x1a\n", ihdr_chunk]
+            if extra_chunks:
+                for ctype, payload in extra_chunks:
+                    parts.append(_png_chunk(ctype, payload))
+            if add_actl:
+                parts.append(_png_chunk(b"acTL", struct.pack(">II", 2, 0)))
+            if add_fctl:
+                parts.append(_png_chunk(b"fcTL", b"\x00" * 26))
+            if w > 1024 or h > 1024:
+                scan_bytes = b"\x00\x00\x00\x00"
+            else:
+                expected = poll._png_expected_scanline_bytes(w, h, 2, 8, interlace)
+                scan_bytes = b"\x00" * (expected + (32 if zlib_bomb else 0))
+            parts.append(_png_chunk(b"IDAT", zlib.compress(scan_bytes)))
+            parts.append(_png_chunk(b"IEND", b""))
+            return b"".join(parts) + trailing
+
+        def _make_jpeg(
+            w,
+            h,
+            *,
+            marker=0xC0,
+            app_payload=b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00",
+            com_payload=None,
+            extra_sof=None,
+            add_dri=False,
+            bad_samp=False,
+            add_dnl=False,
+            trailing=b"",
+        ):
+            parts = [b"\xff\xd8"]
+            if app_payload:
+                parts.append(b"\xff\xe0" + struct.pack(">H", 2 + len(app_payload)) + app_payload)
+            if com_payload:
+                parts.append(b"\xff\xfe" + struct.pack(">H", 2 + len(com_payload)) + com_payload)
+            samp = 0x55 if bad_samp else 0x11
+            sof_body = struct.pack(">BHHB", 8, h, w, 3) + bytes([1, samp, 0, 2, 0x11, 0, 3, 0x11, 0])
+            parts.append(bytes([0xFF, marker]) + struct.pack(">H", 2 + len(sof_body)) + sof_body)
+            if extra_sof is not None:
+                ew, eh = extra_sof
+                sof2 = struct.pack(">BHHB", 8, eh, ew, 3) + b"\x01\x11\x00\x02\x11\x00\x03\x11\x00"
+                parts.append(b"\xff\xc0" + struct.pack(">H", 2 + len(sof2)) + sof2)
+            if add_dnl:
+                parts.append(b"\xff\xdc\x00\x04\x00\x10")
+            if add_dri:
+                parts.append(b"\xff\xdd\x00\x04\x00\x01")
+            sos_body = b"\x03\x01\x00\x02\x00\x03\x00\x00\x3f\x00"
+            parts.append(b"\xff\xda" + struct.pack(">H", 2 + len(sos_body)) + sos_body)
+            if add_dri:
+                parts.append(b"\x12\xff\x00\x34\xff\xd0\x56")
+            else:
+                parts.append(b"\xff\x00\x11")
+            parts.append(b"\xff\xd9")
+            return b"".join(parts) + trailing
+
+        def _riff_chunk(fcc, payload):
+            pad = b"\x00" if (len(payload) & 1) else b""
+            return fcc + struct.pack("<I", len(payload)) + payload + pad
+
+        def _make_webp_vp8(w, h, *, keyframe=True, exif=None, nonzero_pad=False, trailing=b""):
+            first_byte = 0x00 if keyframe else 0x01
+            vp8 = bytes((first_byte, 0x00, 0x00)) + b"\x9d\x01\x2a" + struct.pack("<HH", w & 0x3FFF, h & 0x3FFF) + b"\x00\x00"
+            body = bytearray(b"WEBP")
+            body.extend(_riff_chunk(b"VP8 ", vp8))
+            if exif is not None:
+                chunk = _riff_chunk(b"EXIF", exif)
+                if nonzero_pad and (len(exif) & 1):
+                    chunk = chunk[:-1] + b"\x7f"
+                body.extend(chunk)
+            return b"RIFF" + struct.pack("<I", len(body)) + bytes(body) + trailing
+
+        def _make_webp_vp8l(w, h, *, version=0, iccp=None):
+            bits = ((w - 1) & 0x3FFF) | (((h - 1) & 0x3FFF) << 14) | ((version & 0x7) << 29)
+            vp8l = b"\x2f" + struct.pack("<I", bits) + b"\x00"
+            body = bytearray(b"WEBP")
+            if iccp is not None:
+                body.extend(_riff_chunk(b"ICCP", iccp))
+            body.extend(_riff_chunk(b"VP8L", vp8l))
+            return b"RIFF" + struct.pack("<I", len(body)) + bytes(body)
+
+        def _make_webp_vp8x(
+            w,
+            h,
+            *,
+            animated=False,
+            alpha=False,
+            reserved_flag=0,
+            reserved_bytes=b"\x00\x00\x00",
+            inner_dims=None,
+            add_anmf=False,
+            exif=None,
+        ):
+            flags = (0x02 if animated else 0x00) | (0x10 if alpha else 0x00) | reserved_flag
+            wm1 = w - 1
+            hm1 = h - 1
+            vp8x = (
+                bytes([flags])
+                + reserved_bytes
+                + bytes([wm1 & 0xFF, (wm1 >> 8) & 0xFF, (wm1 >> 16) & 0xFF])
+                + bytes([hm1 & 0xFF, (hm1 >> 8) & 0xFF, (hm1 >> 16) & 0xFF])
+            )
+            iw, ih = inner_dims if inner_dims is not None else (w, h)
+            body = bytearray(b"WEBP")
+            body.extend(_riff_chunk(b"VP8X", vp8x))
+            if exif is not None:
+                body.extend(_riff_chunk(b"EXIF", exif))
+            if add_anmf:
+                body.extend(_riff_chunk(b"ANMF", b"\x00" * 16))
+            if alpha:
+                body.extend(_riff_chunk(b"ALPH", b"\x00\x01\x02"))
+                vp8 = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", iw & 0x3FFF, ih & 0x3FFF) + b"\x00\x00"
+                body.extend(_riff_chunk(b"VP8 ", vp8))
+            else:
+                bits = ((iw - 1) & 0x3FFF) | (((ih - 1) & 0x3FFF) << 14)
+                vp8l = b"\x2f" + struct.pack("<I", bits) + b"\x00"
+                body.extend(_riff_chunk(b"VP8L", vp8l))
+            return b"RIFF" + struct.pack("<I", len(body)) + bytes(body)
+
+        # 1. Pure-Python image sanitizer unit tests (formats, metadata stripping, bombs).
+        valid_jpg = _make_jpeg(185, 278, app_payload=None)
+        jpg_with_meta = _make_jpeg(185, 278, com_payload=b"strip-me-jpeg", add_dri=True)
+        valid_prog_jpg = _make_jpeg(185, 278, marker=0xC2, app_payload=None)
+        valid_png = _make_png(185, 278)
+        png_with_meta = _make_png(
+            185,
+            278,
+            extra_chunks=[(b"tEXt", b"Comment\x00strip-me-png"), (b"iCCP", b"fake-icc\x00\x00\x78\x9c")],
+        )
+        valid_png_adam7 = _make_png(185, 278, interlace=1)
+        valid_vp8 = _make_webp_vp8(185, 278)
+        vp8_with_exif = _make_webp_vp8(185, 278, exif=b"strip-me-webp")  # odd length tests padding
+        valid_vp8l = _make_webp_vp8l(185, 278)
+        vp8l_with_iccp = _make_webp_vp8l(185, 278, iccp=b"strip-iccp")
+        vp8x_alpha_meta = _make_webp_vp8x(185, 278, alpha=True, exif=b"strip-vp8x")
+
+        self.assertEqual(poll._validate_poster_image(valid_jpg), "jpg")
+        san_jpg = poll._sanitize_poster_image(jpg_with_meta)
+        self.assertIsNotNone(san_jpg)
+        self.assertEqual(san_jpg[0], "jpg")
+        self.assertNotIn(b"JFIF", san_jpg[1])
+        self.assertNotIn(b"strip-me-jpeg", san_jpg[1])
+        self.assertIn(b"\xff\xd0", san_jpg[1])
+        self.assertEqual(poll._sanitize_poster_image(san_jpg[1]), san_jpg)  # idempotent
+        self.assertEqual(poll._validate_poster_image(valid_prog_jpg), "jpg")
+
+        san_png = poll._sanitize_poster_image(png_with_meta)
+        self.assertEqual(san_png, ("png", valid_png))
+        self.assertNotIn(b"strip-me-png", san_png[1])
+        self.assertNotIn(b"iCCP", san_png[1])
+        self.assertEqual(poll._validate_poster_image(valid_png_adam7), "png")
+
+        self.assertEqual(poll._sanitize_poster_image(vp8_with_exif), ("webp", valid_vp8))
+        self.assertEqual(poll._sanitize_poster_image(vp8l_with_iccp), ("webp", valid_vp8l))
+        san_vp8x = poll._sanitize_poster_image(vp8x_alpha_meta)
+        self.assertIsNotNone(san_vp8x)
+        self.assertEqual(san_vp8x[0], "webp")
+        self.assertNotIn(b"strip-vp8x", san_vp8x[1])
+        self.assertEqual(poll._sanitize_poster_image(san_vp8x[1]), san_vp8x)
+
+        for bad_name, bad_blob in (
+            ("empty", b""),
+            ("html", b"<html><body>nope</body></html>"),
+            ("svg", b'<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"></svg>'),
+            ("gif", b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"),
+            ("png_bomb_dims", _make_png(20000, 20000)),
+            ("png_over_pixel_budget", _make_png(1024, 1024)),
+            ("png_zlib_bomb", _make_png(32, 32, zlib_bomb=True)),
+            ("png_bad_crc", _make_png(32, 32, bad_crc=True)),
+            ("png_apng_actl", _make_png(32, 32, add_actl=True)),
+            ("png_apng_fctl", _make_png(32, 32, add_fctl=True)),
+            ("png_trailing_bytes", _make_png(32, 32, trailing=b"junk")),
+            ("jpeg_oversized_dims", _make_jpeg(2048, 2048)),
+            ("jpeg_mismatched_sof", _make_jpeg(185, 278, extra_sof=(400, 400))),
+            ("jpeg_arithmetic", _make_jpeg(185, 278, marker=0xC9)),
+            ("jpeg_dnl", _make_jpeg(185, 278, add_dnl=True)),
+            ("jpeg_bad_samp", _make_jpeg(185, 278, bad_samp=True)),
+            ("jpeg_trailing", _make_jpeg(185, 278, trailing=b"\x00")),
+            ("jpeg_truncated", b"\xff\xd8\xff\xc0\x00\x08"),
+            ("webp_vp8_oversized", _make_webp_vp8(2048, 2048)),
+            ("webp_vp8_nonkey", _make_webp_vp8(185, 278, keyframe=False)),
+            ("webp_vp8_nonzero_pad", _make_webp_vp8(185, 278, exif=b"odd", nonzero_pad=True)),
+            ("webp_vp8_trailing", _make_webp_vp8(185, 278, trailing=b"x")),
+            ("webp_vp8l_oversized", _make_webp_vp8l(2048, 2048)),
+            ("webp_vp8l_nonzero_ver", _make_webp_vp8l(185, 278, version=1)),
+            ("webp_vp8x_animated", _make_webp_vp8x(185, 278, animated=True)),
+            ("webp_vp8x_anmf", _make_webp_vp8x(185, 278, add_anmf=True)),
+            ("webp_vp8x_reserved_flag", _make_webp_vp8x(185, 278, reserved_flag=0x01)),
+            ("webp_vp8x_reserved_bytes", _make_webp_vp8x(185, 278, reserved_bytes=b"\x00\x01\x00")),
+            ("webp_vp8x_canvas_mismatch", _make_webp_vp8x(185, 278, inner_dims=(100, 100))),
+            ("webp_vp8x_oversized", _make_webp_vp8x(2048, 2048)),
+            ("over_byte_cap", valid_jpg + b"\x00" * (poll.MAX_POSTER_BYTES + 1)),
+        ):
+            self.assertIsNone(poll._sanitize_poster_image(bad_blob), bad_name)
+
+        # 2. End-to-end TLS CDN server testing byte caps, CT/CE headers, metadata stripping,
+        #    redirects, no API key, cache re-validation, SIGTERM, LRU eviction, and deadlines.
+        cdn_hits = []
+        redirect_target_hits = []
+        streamed_bytes_written = [0]
+        oversized_cl_body_written = [False]
+        trickle_release = threading.Event()
+        slow_started = threading.Event()
+        expected_clean_jpg = poll._sanitize_poster_image(jpg_with_meta)[1]
+        expected_clean_png = poll._sanitize_poster_image(png_with_meta)[1]
+
+        class PosterCDNHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                cdn_hits.append((self.path, self.headers.get("X-Api-Key")))
+                if self.path == "/t/p/w185/good_jpg.jpg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(jpg_with_meta)))
+                    self.end_headers()
+                    self.wfile.write(jpg_with_meta)
+                elif self.path == "/t/p/w185/good_png.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png_with_meta)))
+                    self.end_headers()
+                    self.wfile.write(png_with_meta)
+                elif self.path == "/t/p/w185/good_webp.webp":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/webp")
+                    self.send_header("Content-Length", str(len(vp8l_with_iccp)))
+                    self.end_headers()
+                    self.wfile.write(vp8l_with_iccp)
+                elif self.path == "/t/p/w185/oversized_cl.jpg":
+                    huge_len = poll.MAX_POSTER_BYTES + 1024 * 1024
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(huge_len))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(b"A" * 65536)
+                        oversized_cl_body_written[0] = True
+                    except OSError:
+                        pass
+                elif self.path == "/t/p/w185/oversized_stream.jpg":
+                    # No Content-Length: stream 2 MiB; client must abort near MAX_POSTER_BYTES.
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    chunk = b"\xff\xd8" + b"\x00" * 16382
+                    for _ in range(128):
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                            streamed_bytes_written[0] += len(chunk)
+                            time.sleep(0.002)
+                        except OSError:
+                            break
+                elif self.path == "/t/p/w185/bomb.png":
+                    bomb = _make_png(20000, 20000)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(bomb)))
+                    self.end_headers()
+                    self.wfile.write(bomb)
+                elif self.path == "/t/p/w185/svg_fake.jpg":
+                    svg = b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(svg)))
+                    self.end_headers()
+                    self.wfile.write(svg)
+                elif self.path == "/t/p/w185/svg_ct.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/svg+xml")
+                    self.send_header("Content-Length", str(len(valid_png)))
+                    self.end_headers()
+                    self.wfile.write(valid_png)
+                elif self.path == "/t/p/w185/html_ct.jpg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(valid_jpg)))
+                    self.end_headers()
+                    self.wfile.write(valid_jpg)
+                elif self.path == "/t/p/w185/gzip_enc.jpg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(valid_jpg)))
+                    self.end_headers()
+                    self.wfile.write(valid_jpg)
+                elif self.path == "/t/p/w185/redir.jpg":
+                    self.send_response(302)
+                    self.send_header("Location", "/t/p/w185/redir_target.jpg")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                elif self.path == "/t/p/w185/redir_target.jpg":
+                    redirect_target_hits.append(self.path)
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(valid_jpg)))
+                    self.end_headers()
+                    self.wfile.write(valid_jpg)
+                elif self.path == "/t/p/w185/slow.jpg":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(valid_jpg)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(valid_jpg[:8])
+                        self.wfile.flush()
+                        slow_started.set()
+                        trickle_release.wait(timeout=5.0)
+                    except OSError:
+                        pass
+                elif self.path.startswith("/t/p/w185/evict_"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(valid_jpg)))
+                    self.end_headers()
+                    self.wfile.write(valid_jpg)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        class SeerrStub(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/api/v1/request/count":
+                    _send_json(self, 200, {"pending": 1})
+                elif self.path.startswith("/api/v1/request?"):
+                    _send_json(self, 200, {
+                        "results": [
+                            {
+                                "id": 101,
+                                "type": "movie",
+                                "createdAt": "2026-01-01T00:00:00Z",
+                                "media": {"tmdbId": 5001, "mediaType": "movie"},
+                                "requestedBy": {"displayName": "tester"},
+                            }
+                        ]
+                    })
+                elif self.path == "/api/v1/movie/5001":
+                    _send_json(self, 200, {
+                        "title": "Sample Film",
+                        "releaseDate": "2026-01-01",
+                        "posterPath": "/good_jpg.jpg",
+                    })
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        cdn_srv, cdn_port = _start_tls_http_server(PosterCDNHandler, self._cert, self._key)
+        seerr_srv, seerr_port = _start_tls_http_server(SeerrStub, self._cert, self._key)
+        rogue_srv, rogue_port = _start_tls_http_server(PosterCDNHandler, self._rogue_cert, self._rogue_key)
+        try:
+            poll.POSTER_FETCH_BASE = "https://127.0.0.1:%d/t/p/w185" % cdn_port
+            poll.URL = "https://127.0.0.1:%d" % seerr_port
+
+            # Background poll writes pending_posters.json and makes ZERO CDN requests.
+            code, res = self._run_main()
+            self.assertEqual(code, 0)
+            self.assertTrue(res["ok"])
+            self.assertEqual(cdn_hits, [])
+            self.assertEqual(poll.load_json(poll.PENDING_POSTERS_FILE, None), ["/good_jpg.jpg"])
+
+            # Now queue valid (with metadata to strip) + hostile posters and run fetch-posters.
+            hostile_rel = [
+                "/oversized_cl.jpg",
+                "/oversized_stream.jpg",
+                "/bomb.png",
+                "/svg_fake.jpg",
+                "/svg_ct.png",
+                "/html_ct.jpg",
+                "/gzip_enc.jpg",
+                "/redir.jpg",
+            ]
+            test_paths = [
+                "/good_jpg.jpg",
+                "/good_png.png",
+                "/good_webp.webp",
+            ] + hostile_rel + ["/../traversal.jpg"]
+            poll.save_json(poll.PENDING_POSTERS_FILE, test_paths)
+            code_fp, res_fp = self._run_main(["fetch-posters"])
+            self.assertEqual(code_fp, 0)
+            self.assertTrue(res_fp["ok"])
+            self.assertTrue(res_fp["complete"])
+            self.assertEqual(
+                set(res_fp["failed"]),
+                {poll.POSTER_BASE + rel for rel in hostile_rel},
+            )
+
+            posters_map = res_fp["posters"]
+            expected_good = {
+                poll.POSTER_BASE + "/good_jpg.jpg": ("jpg", expected_clean_jpg),
+                poll.POSTER_BASE + "/good_png.png": ("png", expected_clean_png),
+                poll.POSTER_BASE + "/good_webp.webp": ("webp", valid_vp8l),
+            }
+            self.assertEqual(set(posters_map.keys()), set(expected_good.keys()))
+            self.assertEqual(redirect_target_hits, [])
+            for path_hit, sent_key in cdn_hits:
+                self.assertIsNone(sent_key, "API key leaked to CDN on %s" % path_hit)
+            self.assertLess(streamed_bytes_written[0], 1024 * 1024)
+
+            # Verify directory/file permissions, URI contract, and sanitized bytes on disk.
+            posters_dir = os.path.join(poll.STATE_DIR, "posters")
+            self.assertEqual(stat.S_IMODE(os.stat(posters_dir).st_mode), 0o700)
+            uri_re = re.compile(r"^file:///[^\x00-\x1f\x7f?#\\]+/omarchy-seerr/posters/[0-9a-f]{32}\.(jpg|png|webp)$")
+            for url_key, (ext, expected_bytes) in expected_good.items():
+                uri = posters_map[url_key]
+                self.assertRegex(uri, uri_re)
+                self.assertTrue(uri.endswith("." + ext))
+                local_path = urllib.parse.unquote(urllib.parse.urlsplit(uri).path)
+                self.assertTrue(os.path.isfile(local_path))
+                self.assertEqual(stat.S_IMODE(os.stat(local_path).st_mode), 0o600)
+                with open(local_path, "rb") as f:
+                    self.assertEqual(f.read(), expected_bytes)
+
+            self.assertEqual(len(os.listdir(posters_dir)), 3)
+
+            # 3. Cache hit makes ZERO CDN requests.
+            cdn_hits.clear()
+            poll.save_json(poll.PENDING_POSTERS_FILE, ["/good_jpg.jpg", "/good_png.png", "/good_webp.webp"])
+            code_hit, res_hit = self._run_main(["fetch-posters"])
+            self.assertEqual(code_hit, 0)
+            self.assertTrue(res_hit["ok"])
+            self.assertTrue(res_hit["complete"])
+            self.assertEqual(res_hit["failed"], [])
+            self.assertEqual(set(res_hit["posters"].keys()), set(expected_good.keys()))
+            self.assertEqual(cdn_hits, [])
+
+            # 4. Tampered cache file (broad mode 0644 OR unstripped metadata at 0600) is rejected & purged.
+            jpg_uri = res_hit["posters"][poll.POSTER_BASE + "/good_jpg.jpg"]
+            jpg_path = urllib.parse.unquote(urllib.parse.urlsplit(jpg_uri).path)
+            os.chmod(jpg_path, 0o644)
+            poll.save_json(poll.PENDING_POSTERS_FILE, ["/good_jpg.jpg"])
+            poll.POSTER_FETCH_BASE = "https://127.0.0.1:1/t/p/w185"
+            code_bad_perm, res_bad_perm = self._run_main(["fetch-posters"])
+            self.assertEqual(code_bad_perm, 0)
+            self.assertEqual(res_bad_perm["posters"], {})
+            self.assertEqual(res_bad_perm["failed"], [poll.POSTER_BASE + "/good_jpg.jpg"])
+            self.assertFalse(os.path.exists(jpg_path))
+
+            # Unstripped JPEG planted at 0600 inside cache dir must be rejected & purged verbatim check.
+            with open(jpg_path, "wb") as f:
+                f.write(jpg_with_meta)
+            os.chmod(jpg_path, 0o600)
+            code_unstripped, res_unstripped = self._run_main(["fetch-posters"])
+            self.assertEqual(code_unstripped, 0)
+            self.assertEqual(res_unstripped["posters"], {})
+            self.assertFalse(os.path.exists(jpg_path))
+
+            # Plain HTTP POSTER_FETCH_BASE is refused.
+            poll.POSTER_FETCH_BASE = "http://127.0.0.1:%d/t/p/w185" % cdn_port
+            code_http, res_http = self._run_main(["fetch-posters"])
+            self.assertEqual(code_http, 0)
+            self.assertEqual(res_http["posters"], {})
+            self.assertTrue(res_http["complete"])
+            self.assertEqual(res_http["failed"], [poll.POSTER_BASE + "/good_jpg.jpg"])
+
+            # Untrusted TLS certificate is refused.
+            poll.POSTER_FETCH_BASE = "https://127.0.0.1:%d/t/p/w185" % rogue_port
+            code_tls, res_tls = self._run_main(["fetch-posters"])
+            self.assertEqual(code_tls, 0)
+            self.assertEqual(res_tls["posters"], {})
+            self.assertTrue(res_tls["complete"])
+
+            # 5. Slow trickle poster is bounded by POSTER_DEADLINE_SEC (complete=False) while keeping cache hits.
+            poll.POSTER_FETCH_BASE = "https://127.0.0.1:%d/t/p/w185" % cdn_port
+            poll.POSTER_DEADLINE_SEC = 0.6
+            poll.POSTER_TIMEOUT = 0.6
+            poll.save_json(poll.PENDING_POSTERS_FILE, ["/good_png.png", "/slow.jpg"])
+            t0 = time.monotonic()
+            code_slow, res_slow = self._run_main(["fetch-posters"])
+            elapsed = time.monotonic() - t0
+            self.assertEqual(code_slow, 0)
+            self.assertTrue(res_slow["ok"])
+            self.assertFalse(res_slow["complete"])
+            self.assertLess(elapsed, 2.0)
+            self.assertIn(poll.POSTER_BASE + "/good_png.png", res_slow["posters"])
+            self.assertNotIn(poll.POSTER_BASE + "/slow.jpg", res_slow["posters"])
+
+            # 6. SIGTERM cancellation exits cleanly without leaving .tmp files (both modes).
+            for managed_flag in ("0", "1"):
+                slow_started.clear()
+                trickle_release.clear()
+                poll.save_json(poll.PENDING_POSTERS_FILE, ["/slow.jpg"])
+                term_env = dict(
+                    os.environ,
+                    XDG_STATE_HOME=self.state_home,
+                    OMARCHY_SEERR_CONFIG="/no/such/cfg.json",
+                    PYTHONPATH=PLUGIN_DIR,
+                    SEERR_MANAGED_TIMEOUT=managed_flag,
+                    SEERR_TEST_CDN_BASE="https://127.0.0.1:%d/t/p/w185" % cdn_port,
+                )
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-B",
+                        "-c",
+                        (
+                            "import os, sys, poll; "
+                            "poll.POSTER_FETCH_BASE = os.environ['SEERR_TEST_CDN_BASE']; "
+                            "sys.argv = ['poll.py', 'fetch-posters']; "
+                            "poll.main()"
+                        ),
+                    ],
+                    env=term_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    self.assertTrue(slow_started.wait(timeout=3.0))
+                    proc.terminate()
+                    out_term, err_term = proc.communicate(timeout=5.0)
+                    self.assertEqual(proc.returncode, 143, (managed_flag, out_term, err_term))
+                    if managed_flag == "1":
+                        self.assertEqual(out_term.strip(), "")
+                    else:
+                        term_json = json.loads(out_term.strip())
+                        self.assertFalse(term_json["ok"])
+                        self.assertEqual(term_json["error"], "cancelled")
+                    self.assertEqual([n for n in os.listdir(posters_dir) if ".tmp" in n], [])
+                finally:
+                    trickle_release.set()
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+
+            # 7. Cache eviction respects BOTH MAX_POSTER_CACHE and MAX_POSTER_CACHE_BYTES (LRU).
+            poll.POSTER_DEADLINE_SEC = 5.0
+            poll.POSTER_TIMEOUT = 2.0
+            poll.MAX_POSTER_CACHE = 3
+            poll.MAX_POSTER_CACHE_BYTES = 1024 * 1024
+            poll.save_json(
+                poll.PENDING_POSTERS_FILE,
+                ["/evict_1.jpg", "/evict_2.jpg", "/evict_3.jpg"],
+            )
+            code_ev, res_ev = self._run_main(["fetch-posters"])
+            self.assertEqual(code_ev, 0)
+            self.assertTrue(res_ev["ok"])
+            self.assertEqual(len(res_ev["posters"]), 3)
+            self.assertLessEqual(len(os.listdir(posters_dir)), 3)
+
+            # Byte budget eviction: keep active entry and newer LRU entries, evict oldest.
+            for fname in list(os.listdir(posters_dir)):
+                os.unlink(os.path.join(posters_dir, fname))
+            poll.MAX_POSTER_CACHE = 10
+            one_size = len(valid_jpg)
+            poll.MAX_POSTER_CACHE_BYTES = one_size * 2
+            poll.save_json(poll.PENDING_POSTERS_FILE, ["/evict_1.jpg", "/evict_2.jpg"])
+            code_b1, res_b1 = self._run_main(["fetch-posters"])
+            self.assertEqual(code_b1, 0)
+            p1 = urllib.parse.unquote(urllib.parse.urlsplit(res_b1["posters"][poll.POSTER_BASE + "/evict_1.jpg"]).path)
+            p2 = urllib.parse.unquote(urllib.parse.urlsplit(res_b1["posters"][poll.POSTER_BASE + "/evict_2.jpg"]).path)
+            os.utime(p1, (1000.0, 1000.0))  # make evict_1 oldest
+            os.utime(p2, (2000.0, 2000.0))
+            poll.save_json(poll.PENDING_POSTERS_FILE, ["/evict_3.jpg"])
+            code_b2, res_b2 = self._run_main(["fetch-posters"])
+            self.assertEqual(code_b2, 0)
+            self.assertTrue(res_b2["ok"])
+            self.assertFalse(os.path.exists(p1))
+            self.assertTrue(os.path.exists(p2))
+            self.assertLessEqual(
+                sum(os.path.getsize(os.path.join(posters_dir, n)) for n in os.listdir(posters_dir)),
+                poll.MAX_POSTER_CACHE_BYTES,
+            )
+        finally:
+            trickle_release.set()
+            cdn_srv.shutdown()
+            cdn_srv.server_close()
+            seerr_srv.shutdown()
+            seerr_srv.server_close()
+            rogue_srv.shutdown()
+            rogue_srv.server_close()
 
 
 if __name__ == "__main__":

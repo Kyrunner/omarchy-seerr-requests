@@ -161,6 +161,28 @@ check "symlinked state root is refused by cancel-notify" \
 check "symlinked state root creates no cancel lock or marker" \
   "absent" "$([ -e "$WORK/real/omarchy-seerr/.notify_cancel.lock" ] || [ -e "$WORK/real/omarchy-seerr/notify_cancel.json" ] && echo present || echo absent)"
 
+# Planted symlink at posters/ dir and symlinked pending_posters.json for fetch-posters
+rm -rf "$XDG_STATE_HOME"; mkdir -p "$STATE" "$WORK/poster_victim"
+chmod 0700 "$XDG_STATE_HOME" "$STATE"
+printf '["/a.jpg"]\n' > "$STATE/pending_posters.json"
+ln -s "$WORK/poster_victim" "$STATE/posters"
+OMARCHY_SEERR_CONFIG=/no/such/cfg.json bash "$PLUGIN/backend.sh" fetch-posters >/dev/null 2>&1
+check "fetch-posters fails on planted posters/ symlink" \
+  "0" "$([ "$?" -ne 0 ] && echo 0 || echo 1)"
+check "planted posters/ symlink target untouched" \
+  "empty" "$([ -z "$(ls -A "$WORK/poster_victim")" ] && echo empty || echo modified)"
+
+rm -f "$STATE/posters" "$STATE/pending_posters.json"
+printf '["/a.jpg"]\n' > "$WORK/pending_posters_victim.json"
+ln -s "$WORK/pending_posters_victim.json" "$STATE/pending_posters.json"
+OMARCHY_SEERR_CONFIG=/no/such/cfg.json bash "$PLUGIN/backend.sh" fetch-posters >/dev/null 2>&1
+check "fetch-posters fails on symlinked pending_posters.json" \
+  "0" "$([ "$?" -ne 0 ] && echo 0 || echo 1)"
+
+XDG_STATE_HOME="$WORK/linked" OMARCHY_SEERR_CONFIG=/no/such/cfg.json bash "$PLUGIN/backend.sh" fetch-posters >/dev/null 2>&1
+check "symlinked state root is refused by fetch-posters" \
+  "0" "$([ "$?" -ne 0 ] && echo 0 || echo 1)"
+
 # ---------------------------------------------------------------- 7. symlink higher up
 # Not just the last parent: a symlink two levels above the state dir.
 rm -rf "$WORK/up"; mkdir -p "$WORK/up/realdir/state"

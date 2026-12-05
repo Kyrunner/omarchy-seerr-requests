@@ -32,6 +32,7 @@ import ipaddress
 import json
 import math
 import os
+import pathlib
 import re
 import select
 import signal
@@ -45,6 +46,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 URL = os.environ.get("SEERR_URL", "").rstrip("/")
 PUBLIC_URL = os.environ.get("SEERR_PUBLIC_URL", "").rstrip("/")
@@ -64,6 +66,7 @@ TITLES_FILE = os.path.join(STATE_DIR, "titles.json")
 ENDPOINT_FILE = os.path.join(STATE_DIR, "endpoint.json")
 NOTIFY_CANCEL_FILE = os.path.join(STATE_DIR, "notify_cancel.json")
 NOTIFY_CANCEL_LOCK = ".notify_cancel.lock"
+PENDING_POSTERS_FILE = os.path.join(STATE_DIR, "pending_posters.json")
 
 # Long enough that moving around the house does not thrash the choice, short
 # enough that coming home restores the LAN path without intervention.
@@ -75,12 +78,15 @@ PUBLIC_TIMEOUT = 10
 # count is still exact -- only the rendered list is capped, and `truncated` says so.
 MAX_ITEMS = 50
 POSTER_BASE = "https://image.tmdb.org/t/p/w185"
+POSTER_FETCH_BASE = POSTER_BASE
 
 # Whole-operation wall-clock budgets (monotonic seconds) and notification bounds.
 # Keeps a slow, stalled, or hostile server (or a wedged notification daemon)
 # from occupying the poll worker across refresh intervals.
 POLL_DEADLINE_SEC = 14.0
 NOTIFY_DEADLINE_SEC = 10.0
+POSTER_DEADLINE_SEC = 12.0
+POSTER_TIMEOUT = 4.0
 NOTIFY_TIMEOUT = 5.0
 PENDING_NOTIFY_TTL_SEC = 30.0
 MAX_NOTIFICATIONS = 5
@@ -90,6 +96,21 @@ MAX_NOTIFICATIONS = 5
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_STATE_BYTES = 1 * 1024 * 1024
 MAX_TITLES_CACHE = 500
+# Poster images are fetched out-of-process with strict byte and pixel caps so
+# Qt never buffers unbounded remote CDN responses in shell memory.
+MAX_POSTER_BYTES = 256 * 1024
+MAX_POSTER_DIM = 1024
+MAX_POSTER_PIXELS = 512 * 1024
+MAX_POSTER_CACHE = 100
+MAX_POSTER_CACHE_BYTES = 16 * 1024 * 1024
+POSTER_TMP_STALE_SEC = 60.0
+_ALLOWED_POSTER_CTYPES = frozenset({
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "application/octet-stream",
+})
 
 # Bounds for strings emitted to QML and desktop notifications.
 MAX_TITLE_LEN = 200
@@ -108,12 +129,15 @@ MAX_STAGED_SCAN = 128
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _POSTER_PATH_RE = re.compile(r"/[A-Za-z0-9_.-]{1,128}")
 _POSTER_URL_RE = re.compile(r"^https://image\.tmdb\.org/t/p/w185/[A-Za-z0-9_.-]{1,128}$")
+_POSTER_CACHE_FILE_RE = re.compile(r"^[0-9a-f]{32}\.(jpg|png|webp)$")
+_POSTER_CACHE_TMP_RE = re.compile(r"^\.[0-9a-f]{32}\.(jpg|png|webp)\.[0-9a-f]{16}\.tmp$")
 _NOTIFY_TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _NOTIFY_SESSION_RE = re.compile(r"^[0-9a-f]{16,32}$")
 _STAGED_NOTIFY_RE = re.compile(r"^pending_notify\.[0-9a-f]{32}\.json$")
 _STAGED_CLAIM_RE = re.compile(r"^\.pending_notify\.[0-9a-f]{32}\.json\.[0-9a-f]{16}\.claim$")
 
 _notify_aborted = False
+_poster_aborted = False
 
 
 def die(msg):
@@ -139,6 +163,10 @@ class PollTimeout(Exception):
 
 class NotifyCancelled(BaseException):
     """Notification delivery was cancelled via SIGTERM or opt-out."""
+
+
+class PosterCancelled(BaseException):
+    """Poster fetch was cancelled via SIGTERM."""
 
 
 _deadline = None
@@ -558,13 +586,14 @@ def _validate_poster_url(url):
     return url if _POSTER_URL_RE.fullmatch(url) else ""
 
 
-def _read_bounded(resp, timeout):
-    """Read up to MAX_RESPONSE_BYTES within the remaining operation deadline.
+def _read_bounded(resp, timeout, max_bytes=None):
+    """Read up to max_bytes (default MAX_RESPONSE_BYTES) within the deadline.
 
     Uses read1() so each iteration performs at most one socket recv() and
     re-clamps the socket timeout against the monotonic deadline, preventing a
     trickle/slowloris server from stretching one response past the budget.
     """
+    limit = MAX_RESPONSE_BYTES if max_bytes is None else max_bytes
     read_fn = getattr(resp, "read1", resp.read)
     raw_fp = getattr(resp, "fp", None)
     sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
@@ -578,7 +607,7 @@ def _read_bounded(resp, timeout):
             except OSError:
                 pass
         try:
-            chunk = read_fn(min(65536, MAX_RESPONSE_BYTES + 1 - total))
+            chunk = read_fn(min(65536, limit + 1 - total))
         except (socket.timeout, TimeoutError):
             rem = _remaining()
             if rem is not None and rem <= 0:
@@ -587,7 +616,7 @@ def _read_bounded(resp, timeout):
         if not chunk:
             break
         total += len(chunk)
-        if total > MAX_RESPONSE_BYTES:
+        if total > limit:
             raise EndpointRefused("response too large")
         chunks.append(chunk)
     return b"".join(chunks)
@@ -2281,6 +2310,884 @@ def dispatch_notify(token_raw, session_raw, epoch_raw):
             signal.signal(signal.SIGTERM, prev_sigterm)
 
 
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_VALID_DEPTHS = {
+    0: (1, 2, 4, 8, 16),
+    2: (8, 16),
+    3: (1, 2, 4, 8),
+    4: (8, 16),
+    6: (8, 16),
+}
+_PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+_ADAM7_PASSES = (
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+)
+
+
+def _dims_ok(w, h):
+    return (
+        1 <= w <= MAX_POSTER_DIM
+        and 1 <= h <= MAX_POSTER_DIM
+        and (w * h) <= MAX_POSTER_PIXELS
+    )
+
+
+def _png_expected_scanline_bytes(width, height, color_type, bit_depth, interlace):
+    bpp = _PNG_CHANNELS[color_type] * bit_depth
+
+    def pass_bytes(pw, ph):
+        if pw <= 0 or ph <= 0:
+            return 0
+        row_bytes = (pw * bpp + 7) // 8
+        return ph * (1 + row_bytes)
+
+    if interlace == 0:
+        return pass_bytes(width, height)
+    total = 0
+    for x0, y0, dx, dy in _ADAM7_PASSES:
+        pw = ((width - x0 + dx - 1) // dx) if width > x0 else 0
+        ph = ((height - y0 + dy - 1) // dy) if height > y0 else 0
+        total += pass_bytes(pw, ph)
+    return total
+
+
+def _sanitize_png(data):
+    """Validate PNG signature/chunks/CRC, decompress IDAT within exact scanline bounds,
+    reject APNG/trailing data, strip ancillary chunks, and rebuild minimal PNG bytes."""
+    n = len(data)
+    if n < 33 or data[:8] != _PNG_SIG:
+        return None
+
+    pos = 8
+    ihdr_raw = None
+    plte_raw = None
+    plte_entries = 0
+    trns_raw = None
+    idat_chunks = []
+    idat_payloads = []
+    seen_idat = False
+    idat_ended = False
+    seen_iend = False
+    iend_raw = None
+
+    width = height = bit_depth = color_type = interlace = 0
+
+    while pos < n:
+        if pos + 12 > n:
+            return None
+        length = struct.unpack_from(">I", data, pos)[0]
+        if length > 0x7FFFFFFF or pos + 12 + length > n:
+            return None
+        ctype = data[pos + 4 : pos + 8]
+        if not all((65 <= b <= 90) or (97 <= b <= 122) for b in ctype):
+            return None
+        payload_start = pos + 8
+        payload_end = payload_start + length
+        stored_crc = struct.unpack_from(">I", data, payload_end)[0]
+        if (zlib.crc32(data[pos + 4 : payload_end]) & 0xFFFFFFFF) != stored_crc:
+            return None
+
+        raw_chunk = data[pos : payload_end + 4]
+        payload = data[payload_start:payload_end]
+        pos = payload_end + 4
+
+        if ihdr_raw is None:
+            if ctype != b"IHDR" or length != 13:
+                return None
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack_from(
+                ">IIBBBBB", payload, 0
+            )
+            if not _dims_ok(width, height):
+                return None
+            if comp != 0 or filt != 0 or interlace not in (0, 1):
+                return None
+            if color_type not in _PNG_VALID_DEPTHS:
+                return None
+            if bit_depth not in _PNG_VALID_DEPTHS[color_type]:
+                return None
+            ihdr_raw = raw_chunk
+            continue
+
+        if ctype == b"IHDR":
+            return None
+        if ctype in (b"acTL", b"fcTL", b"fdAT"):
+            return None  # reject animated PNG (APNG)
+
+        if ctype == b"PLTE":
+            if seen_idat or plte_raw is not None:
+                return None
+            if color_type in (0, 4):
+                return None
+            if length == 0 or (length % 3) != 0:
+                return None
+            plte_entries = length // 3
+            if plte_entries > 256:
+                return None
+            if color_type == 3 and plte_entries > (1 << bit_depth):
+                return None
+            plte_raw = raw_chunk
+        elif ctype == b"tRNS":
+            if seen_idat or trns_raw is not None:
+                return None
+            if color_type == 0:
+                if length != 2:
+                    return None
+            elif color_type == 2:
+                if length != 6:
+                    return None
+            elif color_type == 3:
+                if plte_raw is None or not (1 <= length <= plte_entries):
+                    return None
+            else:
+                return None
+            trns_raw = raw_chunk
+        elif ctype == b"IDAT":
+            if idat_ended:
+                return None
+            if color_type == 3 and plte_raw is None:
+                return None
+            seen_idat = True
+            idat_chunks.append(raw_chunk)
+            idat_payloads.append(payload)
+        elif ctype == b"IEND":
+            if length != 0 or pos != n:
+                return None
+            seen_iend = True
+            iend_raw = raw_chunk
+            break
+        else:
+            # Strip all ancillary metadata chunks (tEXt, zTXt, iTXt, iCCP, eXIf, etc.).
+            if seen_idat:
+                idat_ended = True
+
+    if not seen_iend or not seen_idat or pos != n:
+        return None
+    if color_type == 3 and plte_raw is None:
+        return None
+
+    expected = _png_expected_scanline_bytes(width, height, color_type, bit_depth, interlace)
+    try:
+        dec = zlib.decompressobj()
+        total = 0
+        for chunk in idat_payloads:
+            if not chunk:
+                continue
+            if dec.eof:
+                return None
+            budget = (expected + 1) - total
+            if budget <= 0:
+                return None
+            out = dec.decompress(chunk, budget)
+            total += len(out)
+            if total > expected or dec.unconsumed_tail:
+                return None
+        if not dec.eof or dec.unused_data:
+            return None
+        if dec.flush():
+            return None
+        if total != expected:
+            return None
+    except zlib.error:
+        return None
+
+    parts = [_PNG_SIG, ihdr_raw]
+    if plte_raw is not None:
+        parts.append(plte_raw)
+    if trns_raw is not None:
+        parts.append(trns_raw)
+    parts.extend(idat_chunks)
+    parts.append(iend_raw)
+    clean = b"".join(parts)
+    if len(clean) > MAX_POSTER_BYTES:
+        return None
+    return clean
+
+
+def _sanitize_jpeg(data):
+    """Validate JPEG structure/dimensions, strip APP0-APP15 and COM metadata, and rebuild."""
+    n = len(data)
+    if n < 4 or data[:2] != b"\xff\xd8":
+        return None
+
+    out = [b"\xff\xd8"]
+    pos = 2
+    seen_sof = False
+    num_comp = 0
+    sos_count = 0
+    seen_eoi = False
+
+    while pos < n:
+        if data[pos] != 0xFF:
+            return None
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            return None
+        marker = data[pos]
+        pos += 1
+
+        if marker in (0x00, 0xD8, 0xDC):
+            return None  # stuffed zero, nested SOI, or DNL
+        if marker == 0x01 or (0xD0 <= marker <= 0xD7):
+            return None  # TEM or restart marker outside entropy-coded scan
+        if marker == 0xD9:
+            if not seen_sof or sos_count < 1 or pos != n:
+                return None
+            out.append(b"\xff\xd9")
+            seen_eoi = True
+            break
+
+        if pos + 2 > n:
+            return None
+        seg_len = struct.unpack_from(">H", data, pos)[0]
+        if seg_len < 2 or pos + seg_len > n:
+            return None
+        seg_body = data[pos + 2 : pos + seg_len]
+        seg_raw = bytes((0xFF, marker)) + data[pos : pos + seg_len]
+        pos += seg_len
+
+        if marker in (0xC0, 0xC1, 0xC2):
+            if seen_sof or len(seg_body) < 6:
+                return None
+            precision, height, width, comps = struct.unpack_from(">BHHB", seg_body, 0)
+            if precision != 8 or comps not in (1, 3, 4):
+                return None
+            if len(seg_body) != 6 + 3 * comps:
+                return None
+            if not _dims_ok(width, height):
+                return None
+            for i in range(comps):
+                hv = seg_body[6 + 3 * i + 1]
+                h_samp, v_samp = hv >> 4, hv & 0x0F
+                if not (1 <= h_samp <= 4 and 1 <= v_samp <= 4):
+                    return None
+            seen_sof = True
+            num_comp = comps
+            out.append(seg_raw)
+        elif (0xE0 <= marker <= 0xEF) or marker == 0xFE:
+            # Strip ALL APP0-APP15 and COM metadata segments.
+            continue
+        elif marker in (0xC4, 0xDB):
+            out.append(seg_raw)
+        elif marker == 0xDD:
+            if seg_len != 4:
+                return None
+            out.append(seg_raw)
+        elif marker == 0xDA:
+            if not seen_sof:
+                return None
+            sos_count += 1
+            if sos_count > 32:
+                return None
+            if len(seg_body) < 4:
+                return None
+            ns = seg_body[0]
+            if not (1 <= ns <= num_comp) or len(seg_body) != 1 + 2 * ns + 3:
+                return None
+            out.append(seg_raw)
+
+            ecs_start = pos
+            found_marker = False
+            while pos < n:
+                idx = data.find(b"\xff", pos)
+                if idx < 0 or idx + 1 >= n:
+                    return None
+                nxt = data[idx + 1]
+                if nxt == 0x00 or (0xD0 <= nxt <= 0xD7):
+                    pos = idx + 2
+                    continue
+                if nxt == 0xFF:
+                    j = idx + 1
+                    while j < n and data[j] == 0xFF:
+                        j += 1
+                    if j >= n or data[j] == 0x00:
+                        return None
+                    if 0xD0 <= data[j] <= 0xD7:
+                        pos = j + 1
+                        continue
+                    out.append(data[ecs_start:idx])
+                    pos = idx
+                    found_marker = True
+                    break
+                out.append(data[ecs_start:idx])
+                pos = idx
+                found_marker = True
+                break
+            if not found_marker:
+                return None
+        else:
+            # Reject arithmetic/lossless/hierarchical/reserved/unknown markers.
+            return None
+
+    if not seen_eoi or not seen_sof or sos_count < 1 or pos != n:
+        return None
+    clean = b"".join(out)
+    if len(clean) > MAX_POSTER_BYTES:
+        return None
+    return clean
+
+
+def _riff_chunk(fcc, payload):
+    pad = b"\x00" if (len(payload) & 1) else b""
+    return fcc + struct.pack("<I", len(payload)) + payload + pad
+
+
+def _sanitize_webp(data):
+    """Validate static WebP RIFF container/dimensions, strip metadata chunks, and rebuild."""
+    n = len(data)
+    if n < 20 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return None
+    riff_size = struct.unpack_from("<I", data, 4)[0]
+    if riff_size < 12 or riff_size + 8 != n:
+        return None
+
+    pos = 12
+    vp8x = None
+    alph_payload = None
+    img_chunk = None  # (fcc, payload, w, h)
+
+    while pos < n:
+        if pos + 8 > n:
+            return None
+        fcc = data[pos : pos + 4]
+        clen = struct.unpack_from("<I", data, pos + 4)[0]
+        pad = clen & 1
+        end = pos + 8 + clen + pad
+        if end > n:
+            return None
+        if pad and data[pos + 8 + clen] != 0:
+            return None
+        payload = data[pos + 8 : pos + 8 + clen]
+        first_chunk = pos == 12
+        pos = end
+
+        if fcc in (b"ANIM", b"ANMF"):
+            return None
+        if fcc == b"VP8X":
+            if not first_chunk or vp8x is not None or clen != 10:
+                return None
+            flags = payload[0]
+            if flags & 0x02:
+                return None  # reject animated WebP
+            if flags & 0xC1:
+                return None  # reserved flags must be zero
+            if payload[1:4] != b"\x00\x00\x00":
+                return None  # reserved bytes must be zero
+            cw = 1 + (payload[4] | (payload[5] << 8) | (payload[6] << 16))
+            ch = 1 + (payload[7] | (payload[8] << 8) | (payload[9] << 16))
+            if not _dims_ok(cw, ch):
+                return None
+            vp8x = (flags, cw, ch)
+        elif fcc == b"ALPH":
+            if vp8x is None or not (vp8x[0] & 0x10):
+                return None
+            if alph_payload is not None or img_chunk is not None or clen < 1:
+                return None
+            alph_payload = payload
+        elif fcc == b"VP8 ":
+            if img_chunk is not None or clen < 10:
+                return None
+            if (payload[0] & 0x01) != 0:
+                return None  # must be keyframe
+            if payload[3:6] != b"\x9d\x01\x2a":
+                return None
+            w_raw, h_raw = struct.unpack_from("<HH", payload, 6)
+            w = w_raw & 0x3FFF
+            h = h_raw & 0x3FFF
+            if not _dims_ok(w, h):
+                return None
+            if vp8x is not None and (w != vp8x[1] or h != vp8x[2]):
+                return None
+            img_chunk = (b"VP8 ", payload, w, h)
+        elif fcc == b"VP8L":
+            if img_chunk is not None or alph_payload is not None or clen < 5:
+                return None
+            if payload[0] != 0x2F:
+                return None
+            bits = struct.unpack_from("<I", payload, 1)[0]
+            version = (bits >> 29) & 0x7
+            if version != 0:
+                return None
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            if not _dims_ok(w, h):
+                return None
+            if vp8x is not None and (w != vp8x[1] or h != vp8x[2]):
+                return None
+            img_chunk = (b"VP8L", payload, w, h)
+        else:
+            # Strip ICCP, EXIF, XMP , and any unknown chunks.
+            continue
+
+    if pos != n or img_chunk is None:
+        return None
+
+    fcc, payload, w, h = img_chunk
+    if alph_payload is not None:
+        if fcc != b"VP8 ":
+            return None
+        vp8x_payload = (
+            bytes((0x10, 0, 0, 0))
+            + (w - 1).to_bytes(3, "little")
+            + (h - 1).to_bytes(3, "little")
+        )
+        body = (
+            b"WEBP"
+            + _riff_chunk(b"VP8X", vp8x_payload)
+            + _riff_chunk(b"ALPH", alph_payload)
+            + _riff_chunk(fcc, payload)
+        )
+    else:
+        body = b"WEBP" + _riff_chunk(fcc, payload)
+
+    clean = b"RIFF" + struct.pack("<I", len(body)) + body
+    if len(clean) > MAX_POSTER_BYTES:
+        return None
+    return clean
+
+
+def _sanitize_poster_image(data):
+    """Return (ext, clean_bytes) if bounded, static, and valid JPEG/PNG/WebP, else None."""
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > MAX_POSTER_BYTES:
+        return None
+    buf = bytes(data)
+    if buf[:2] == b"\xff\xd8":
+        clean = _sanitize_jpeg(buf)
+        return ("jpg", clean) if clean is not None else None
+    if buf[:8] == _PNG_SIG:
+        clean = _sanitize_png(buf)
+        return ("png", clean) if clean is not None else None
+    if buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        clean = _sanitize_webp(buf)
+        return ("webp", clean) if clean is not None else None
+    return None
+
+
+def _validate_poster_image(data):
+    """Return canonical extension ('jpg', 'png', 'webp') if bounded & valid, else None."""
+    res = _sanitize_poster_image(data)
+    return res[0] if res is not None else None
+
+
+def _posters_dir_fd(create=True):
+    """Open/verify STATE_DIR/posters without following symlinks."""
+    dfd = _state_dir_fd(create=create)
+    try:
+        pfd = _open_dir_at(dfd, "posters", create=create)
+    finally:
+        os.close(dfd)
+    try:
+        st = os.fstat(pfd)
+        if st.st_uid != os.getuid():
+            raise PermissionError("poster cache directory is not ours")
+        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError("poster cache directory is writable by others")
+    except BaseException:
+        os.close(pfd)
+        raise
+    return pfd
+
+
+def _save_bytes_at(dfd, name, data):
+    """Atomically write and fsync private (0600) bytes inside verified dfd."""
+    fd = None
+    tmp = None
+    try:
+        tmp = ".%s.%s.tmp" % (name, os.urandom(8).hex())
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd
+        )
+        f = os.fdopen(fd, "wb")
+        fd = None
+        with f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        tmp = None
+        try:
+            os.fsync(dfd)
+        except OSError:
+            pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+
+
+def _read_poster_at(pfd, name, expected_ext=None):
+    """Read, permission-check, and re-verify a cached poster inside pfd."""
+    fd = None
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=pfd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("poster cache file is not regular")
+        if st.st_uid != os.getuid():
+            raise PermissionError("poster cache file is not ours")
+        if stat.S_IMODE(st.st_mode) not in (0o600, 0o400):
+            raise PermissionError("poster cache file permissions are too broad")
+        if st.st_size <= 0 or st.st_size > MAX_POSTER_BYTES:
+            raise ValueError("poster cache file size out of range")
+        f = os.fdopen(fd, "rb")
+        fd = None
+        with f:
+            data = f.read(MAX_POSTER_BYTES + 1)
+            if len(data) > MAX_POSTER_BYTES:
+                raise ValueError("poster cache file too large")
+            if expected_ext is not None:
+                res = _sanitize_poster_image(data)
+                if res is None or res[0] != expected_ext or res[1] != data:
+                    raise ValueError("poster cache file failed verification")
+                try:
+                    os.utime(f.fileno())
+                except OSError:
+                    pass
+        return data
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _poster_cache_stem(poster_path):
+    return hashlib.sha256(poster_path.encode("ascii")).hexdigest()[:32]
+
+
+def _poster_file_uri(filename):
+    if not isinstance(filename, str) or not _POSTER_CACHE_FILE_RE.fullmatch(filename):
+        return ""
+    abs_path = os.path.join(os.path.abspath(STATE_DIR), "posters", filename)
+    return pathlib.Path(abs_path).as_uri()
+
+
+def _lookup_cached_poster(pfd, stem):
+    """Return validated cached filename for stem inside pfd, or None."""
+    for ext in ("jpg", "png", "webp"):
+        name = "%s.%s" % (stem, ext)
+        try:
+            _read_poster_at(pfd, name, expected_ext=ext)
+            return name
+        except FileNotFoundError:
+            continue
+        except (PosterCancelled, NotifyCancelled, PollTimeout):
+            raise
+        except Exception:
+            try:
+                st = os.lstat(name, dir_fd=pfd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+                    os.unlink(name, dir_fd=pfd)
+            except OSError:
+                pass
+            continue
+    return None
+
+
+def _prune_poster_cache_at(pfd, keep_names=()):
+    """Cap cached poster count and total bytes (LRU) and remove stale temp files."""
+    keep = set(keep_names)
+    now = time.time()
+    entries = []
+    try:
+        names = os.listdir(pfd)
+    except OSError:
+        return
+    for name in names:
+        if _POSTER_CACHE_TMP_RE.fullmatch(name):
+            try:
+                st = os.lstat(name, dir_fd=pfd)
+                if stat.S_ISREG(st.st_mode) and (now - st.st_mtime) > POSTER_TMP_STALE_SEC:
+                    os.unlink(name, dir_fd=pfd)
+            except OSError:
+                pass
+            continue
+        if not _POSTER_CACHE_FILE_RE.fullmatch(name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=pfd)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            entries.append((st.st_mtime, st.st_size, name))
+        except OSError:
+            continue
+    count = len(entries)
+    total_bytes = sum(item[1] for item in entries)
+    if count <= MAX_POSTER_CACHE and total_bytes <= MAX_POSTER_CACHE_BYTES:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _mtime, size, name in entries:
+        if count <= MAX_POSTER_CACHE and total_bytes <= MAX_POSTER_CACHE_BYTES:
+            break
+        if name in keep:
+            continue
+        try:
+            os.unlink(name, dir_fd=pfd)
+            count -= 1
+            total_bytes -= size
+        except OSError:
+            pass
+
+
+def _fetch_poster_bytes(poster_path, timeout=POSTER_TIMEOUT):
+    """Fetch one TMDB w185 poster over verified HTTPS with strict byte/type/time caps.
+
+    Never sends X-Api-Key, never uses ambient proxies, never follows redirects,
+    and aborts immediately on disallowed Content-Type/Content-Encoding or when
+    Content-Length or streamed bytes exceed MAX_POSTER_BYTES.
+    """
+    if (
+        not isinstance(poster_path, str)
+        or ".." in poster_path
+        or not _POSTER_PATH_RE.fullmatch(poster_path)
+    ):
+        raise EndpointRefused("invalid poster path")
+    base = POSTER_FETCH_BASE.rstrip("/")
+    _validate_url("poster", base)
+    url = base + poster_path
+    eff = _effective_timeout(timeout)
+    req = urllib.request.Request(
+        url,
+        method="GET",
+        headers={
+            "Accept": "image/jpeg, image/png, image/webp",
+            "Accept-Encoding": "identity",
+        },
+    )
+    try:
+        with _OPENER.open(req, timeout=eff) as r:
+            if r.geturl() != url:
+                raise EndpointRefused("redirected")
+            if not (200 <= r.status < 300):
+                raise EndpointRefused("http %d" % r.status)
+            headers = getattr(r, "headers", None)
+            if headers is not None:
+                ce = headers.get("Content-Encoding")
+                if ce is not None and ce.strip() and ce.strip().lower() != "identity":
+                    raise EndpointRefused("unexpected poster encoding")
+                ct = headers.get("Content-Type")
+                if ct is not None and ct.strip():
+                    mime = ct.split(";", 1)[0].strip().lower()
+                    if mime not in _ALLOWED_POSTER_CTYPES:
+                        raise EndpointRefused("unexpected poster content-type")
+                cl = headers.get("Content-Length")
+                if cl is not None and cl.strip():
+                    try:
+                        n_len = int(cl.strip())
+                        if n_len <= 0 or n_len > MAX_POSTER_BYTES:
+                            raise EndpointRefused("poster too large")
+                    except ValueError:
+                        pass
+            data = _read_bounded(r, eff, max_bytes=MAX_POSTER_BYTES)
+            if not data:
+                raise EndpointRefused("empty poster")
+            return data
+    except urllib.error.HTTPError as e:
+        try:
+            raise EndpointRefused("http %d" % e.code)
+        finally:
+            try:
+                e.close()
+            except Exception:
+                pass
+    except (socket.timeout, TimeoutError):
+        rem = _remaining()
+        if rem is not None and rem <= 0:
+            raise PollTimeout("poll timed out")
+        raise
+    except urllib.error.URLError as e:
+        rem = _remaining()
+        if rem is not None and rem <= 0 and isinstance(e.reason, (socket.timeout, TimeoutError)):
+            raise PollTimeout("poll timed out")
+        raise
+
+
+def fetch_posters():
+    """Fetch, sanitize & cache bounded local poster thumbnails for the current pending queue."""
+    global _poster_aborted
+    _poster_aborted = False
+
+    has_sigterm = (
+        hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+    )
+    prev_sigterm = signal.getsignal(signal.SIGTERM) if has_sigterm else None
+    if has_sigterm:
+        def _on_poster_term(_signum, _frame):
+            global _poster_aborted
+            _poster_aborted = True
+            raise PosterCancelled("cancelled")
+
+        signal.signal(signal.SIGTERM, _on_poster_term)
+
+    _start_deadline(POSTER_DEADLINE_SEC)
+    dfd = None
+    pfd = None
+    try:
+        try:
+            dfd = _state_dir_fd(create=False)
+            raw_list = _read_json_at(dfd, os.path.basename(PENDING_POSTERS_FILE))
+        except FileNotFoundError:
+            _disarm_alarm()
+            print(json.dumps({"ok": True, "posters": {}, "failed": [], "complete": True}))
+            sys.exit(0)
+        finally:
+            if dfd is not None:
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+                dfd = None
+
+        if not isinstance(raw_list, list):
+            die("poster fetch failed")
+
+        paths = []
+        seen = set()
+        for entry in raw_list:
+            if len(paths) >= MAX_ITEMS:
+                break
+            if (
+                isinstance(entry, str)
+                and ".." not in entry
+                and _POSTER_PATH_RE.fullmatch(entry)
+                and entry not in seen
+            ):
+                seen.add(entry)
+                paths.append(entry)
+
+        if not paths:
+            _disarm_alarm()
+            print(json.dumps({"ok": True, "posters": {}, "failed": [], "complete": True}))
+            sys.exit(0)
+
+        pfd = _posters_dir_fd(create=True)
+        posters = {}
+        failed = []
+        active_names = set()
+        missing = []
+
+        # Fast local cache pass first so already-cached posters are always returned
+        # even if a subsequent remote fetch stalls or exhausts the deadline.
+        for rel in paths:
+            if _poster_aborted:
+                raise PosterCancelled("cancelled")
+            stem = _poster_cache_stem(rel)
+            cached_name = _lookup_cached_poster(pfd, stem)
+            if cached_name is not None:
+                uri = _poster_file_uri(cached_name)
+                if uri:
+                    posters[POSTER_BASE + rel] = uri
+                    active_names.add(cached_name)
+                    continue
+            missing.append((rel, stem))
+
+        complete = True
+        for rel, stem in missing:
+            if _poster_aborted:
+                raise PosterCancelled("cancelled")
+            rem = _remaining()
+            if rem is not None and rem <= 0.05:
+                complete = False
+                break
+            full_url = POSTER_BASE + rel
+            try:
+                raw_bytes = _fetch_poster_bytes(rel, timeout=POSTER_TIMEOUT)
+            except PosterCancelled:
+                raise
+            except PollTimeout:
+                complete = False
+                break
+            except Exception:
+                failed.append(full_url)
+                continue
+            sanitized = _sanitize_poster_image(raw_bytes)
+            if sanitized is None:
+                failed.append(full_url)
+                continue
+            ext, clean_bytes = sanitized
+            filename = "%s.%s" % (stem, ext)
+            try:
+                _save_bytes_at(pfd, filename, clean_bytes)
+            except PosterCancelled:
+                raise
+            except PollTimeout:
+                complete = False
+                break
+            except Exception:
+                failed.append(full_url)
+                continue
+            for other_ext in ("jpg", "png", "webp"):
+                if other_ext != ext:
+                    try:
+                        os.unlink("%s.%s" % (stem, other_ext), dir_fd=pfd)
+                    except OSError:
+                        pass
+            uri = _poster_file_uri(filename)
+            if uri:
+                posters[full_url] = uri
+                active_names.add(filename)
+            else:
+                failed.append(full_url)
+
+        _disarm_alarm()
+        try:
+            _prune_poster_cache_at(pfd, keep_names=active_names)
+        except Exception:
+            pass
+
+        print(json.dumps({"ok": True, "posters": posters, "failed": failed, "complete": complete}))
+        sys.exit(0)
+    except PosterCancelled:
+        if has_sigterm:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        _disarm_alarm()
+        if os.environ.get("SEERR_MANAGED_TIMEOUT") == "1":
+            sys.exit(143)
+        print(
+            json.dumps(
+                {"ok": False, "error": "cancelled", "posters": {}, "failed": [], "complete": False}
+            )
+        )
+        sys.exit(143)
+    except PollTimeout:
+        die("poster fetch timed out")
+    except SystemExit:
+        raise
+    except Exception:
+        die("poster fetch failed")
+    finally:
+        if pfd is not None:
+            try:
+                os.close(pfd)
+            except OSError:
+                pass
+        if dfd is not None:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        _disarm_alarm()
+        if has_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def main():
     global _LAST_ENDPOINT
     if len(sys.argv) > 1:
@@ -2293,6 +3200,10 @@ def main():
             if len(sys.argv) != 5:
                 die("unknown command")
             dispatch_notify(sys.argv[2], sys.argv[3], sys.argv[4])
+        elif cmd == "fetch-posters":
+            if len(sys.argv) != 2:
+                die("unknown command")
+            fetch_posters()
         else:
             die("unknown command")
 
@@ -2323,6 +3234,7 @@ def main():
             # Prune so a request approved elsewhere cannot re-notify if it somehow
             # returns to pending, and so the file tracks the queue rather than growing.
             save_json(SEEN_FILE, [])
+            save_json(PENDING_POSTERS_FILE, [])
             _prune_staged_notify()
             _disarm_alarm()
             print(json.dumps({"ok": True, "pending": 0, "requests": [], "truncated": False,
@@ -2397,6 +3309,21 @@ def main():
 
         if titles_dirty:
             save_json(TITLES_FILE, titles)
+
+        pending_posters = []
+        seen_posters = set()
+        for o in out:
+            p = o.get("poster", "")
+            if p.startswith(POSTER_BASE + "/"):
+                rel = p[len(POSTER_BASE):]
+                if (
+                    ".." not in rel
+                    and _POSTER_PATH_RE.fullmatch(rel)
+                    and rel not in seen_posters
+                ):
+                    seen_posters.add(rel)
+                    pending_posters.append(rel)
+        save_json(PENDING_POSTERS_FILE, pending_posters[:MAX_ITEMS])
 
         ids = [o["id"] for o in out]
         seen_raw = load_json(SEEN_FILE, None)

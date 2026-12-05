@@ -75,6 +75,7 @@ Panel {
     id: seerr
     refreshIntervalSec: (root.settings && root.settings.refreshIntervalSec) ? root.settings.refreshIntervalSec : 60
     notifyOnNew: (root.settings && root.settings.notifyOnNew !== undefined) ? !!root.settings.notifyOnNew : true
+    postersEnabled: root.opened && root.showPosters
   }
 
   BarIconButton {
@@ -249,29 +250,36 @@ Panel {
 
               readonly property bool validWebUrl: typeof modelData.web_url === "string"
                                                   && /^https:\/\//i.test(modelData.web_url)
-              readonly property bool validPoster: typeof modelData.poster === "string"
-                                                  && modelData.poster.indexOf("..") === -1
-                                                  && /^https:\/\/image\.tmdb\.org\/t\/p\/w185\/[A-Za-z0-9_.-]{1,128}$/.test(modelData.poster)
+              readonly property string posterFile: (root.opened && root.showPosters && seerr.posterFiles)
+                                                   ? seerr.posterFileFor(modelData.poster)
+                                                   : ""
+              readonly property bool validPosterFile: typeof posterFile === "string"
+                                                      && posterFile.indexOf("..") === -1
+                                                      && !/%(?:2e|2f|5c|00)/i.test(posterFile)
+                                                      && /^file:\/\/\/[^\x00-\x1f\x7f?#\\]+\/omarchy-seerr\/posters\/[0-9a-f]{32}\.(jpg|png|webp)$/.test(posterFile)
 
-              // Poster images are fetched from TMDB (image.tmdb.org) only when
-              // the popup is open AND the user opted in via showPosters, so
-              // background polls never send queue poster IDs or the client IP
-              // to TMDB without user consent and action.
+              // Poster images are fetched out-of-process by backend.sh (bounded
+              // response size, magic/dimension validation, verified HTTPS, no
+              // proxies or redirects) into ~/.local/state/omarchy-seerr/posters/
+              // ONLY when the popup is open AND the user opted in via showPosters.
+              // QML Image only ever loads validated local cache files — never
+              // remote URLs — so Qt never buffers unbounded CDN responses in
+              // shell memory.
               Loader {
                 id: posterLoader
                 Layout.alignment: Qt.AlignTop
-                active: root.opened && root.showPosters && row.validPoster
+                active: root.opened && root.showPosters && row.validPosterFile
                 visible: active
                 Layout.preferredWidth: Style.space(46)
                 Layout.preferredHeight: Style.space(69)   // posters are 2:3
                 sourceComponent: Image {
                   anchors.fill: parent
-                  source: (root.opened && root.showPosters && row.validPoster) ? modelData.poster : ""
+                  source: (root.opened && root.showPosters && row.validPosterFile) ? row.posterFile : ""
                   sourceSize.width: Style.space(92)   // 2x the slot: TMDB w185 downscaled stays crisp on HiDPI
                   sourceSize.height: Style.space(138) // 2x the 2:3 slot so decode size is bounded in both axes
                   fillMode: Image.PreserveAspectFit
                   smooth: true
-                  asynchronous: true                  // never let a slow CDN stall the panel
+                  asynchronous: true                  // never let decode stall the panel
                 }
               }
 

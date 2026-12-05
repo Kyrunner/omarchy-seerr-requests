@@ -379,6 +379,7 @@ poll.STATE_DIR = os.path.join(state_a, "omarchy-seerr")
 poll.SEEN_FILE = os.path.join(poll.STATE_DIR, "seen.json")
 poll.TITLES_FILE = os.path.join(poll.STATE_DIR, "titles.json")
 poll.ENDPOINT_FILE = os.path.join(poll.STATE_DIR, "endpoint.json")
+poll.PENDING_POSTERS_FILE = os.path.join(poll.STATE_DIR, "pending_posters.json")
 poll.URL = "https://127.0.0.1:%d" % slow_port
 poll.PUBLIC_URL = ""
 poll.API_KEY = "test-key"
@@ -590,8 +591,11 @@ check "poll.py removes notify-send and subprocess" "absent" "$(grep -qE 'notify-
 check "Panel.qml guards openUrlExternally to https" "present" "$(grep -q 'if (/\^https:\\/\\//i\.test(modelData\.web_url))' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml bounds poster decode height" "present" "$(grep -q 'sourceSize.height: Style.space(138)' "$PLUGIN/Panel.qml" && echo present || echo missing)"
 check "Panel.qml gates Repeater model on root.opened" "present" "$(grep -q 'model: root.opened ? seerr.requests : \[\]' "$PLUGIN/Panel.qml" && echo present || echo missing)"
-check "Panel.qml gates poster Loader on opened and opt-in showPosters" "present" "$(grep -q 'active: root.opened && root.showPosters && row.validPoster' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "Panel.qml gates poster Loader on opened, opt-in showPosters, and local cache file" "present" "$(grep -q 'active: root.opened && root.showPosters && row.validPosterFile' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "Panel.qml never loads remote poster URLs directly in QML Image" "absent" "$(grep -q 'modelData\.poster.*:' "$PLUGIN/Panel.qml" && echo present || echo absent)"
 check "Panel.qml defaults showPosters to false" "present" "$(grep -q '? !!root.settings.showPosters : false' "$PLUGIN/Panel.qml" && echo present || echo missing)"
+check "SeerrService.qml fetches posters out-of-process via fetch-posters" "present" "$(grep -q '"fetch-posters"' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
+check "SeerrService.qml defines posterWatchdog timer" "present" "$(grep -q 'id: posterWatchdog' "$PLUGIN/SeerrService.qml" && echo present || echo missing)"
 check "Panel.qml clamps title and meta line count" "2" "$(grep -c 'maximumLineCount: 3' "$PLUGIN/Panel.qml")"
 check "backend.sh wraps poll.py in timeout --foreground -k 2 18" "present" "$(grep -q 'timeout --foreground -k 2 18 python3 "\$DIR/poll.py"' "$PLUGIN/backend.sh" && echo present || echo missing)"
 check "backend.sh falls back to exec python3 when timeout absent" "present" "$(grep -q 'exec python3 "\$DIR/poll.py"' "$PLUGIN/backend.sh" && echo present || echo missing)"
