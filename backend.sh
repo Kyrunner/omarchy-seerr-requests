@@ -62,9 +62,6 @@ case "${1:-poll}" in
     ;;
 esac
 
-[ -e "$CFG" ] || fail "not configured"
-[ -f "$CFG" ] && [ -r "$CFG" ] || fail "bad config"
-
 # web_base is the address for BROWSER links only; url stays the API endpoint.
 # Separating them keeps polling on the fast LAN path instead of crossing the
 # public edge, while a click still opens somewhere reachable away from home.
@@ -78,9 +75,12 @@ esac
 # collapses runs of whitespace, so an empty middle field silently shifts the rest
 # along: a config missing `api_key` used to put web_base in its place, pass the
 # non-empty guard, and report "auth failed" — sending the reader after a
-# credential problem that did not exist. Values are validated as strings with no
-# control/newline bytes so line-delimiting is unambiguous and header injection is
-# impossible.
+# credential problem that did not exist. The file is opened once and validated
+# via fstat on the open descriptor (regular file, owned by the effective user,
+# private 0600/0400 mode, bounded size) before reading any bytes. Values are
+# validated as strings with no control/newline bytes so line-delimiting is
+# unambiguous and header injection is impossible.
+CFG_RC=0
 FIELDS=$(python3 - "$CFG" <<'PY'
 import json, os, stat, sys
 
@@ -88,10 +88,14 @@ MAX_CFG_BYTES = 64 * 1024
 
 fd = None
 try:
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(sys.argv[1], flags)
     st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_CFG_BYTES:
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) not in (0o600, 0o400):
+        sys.exit(3)
+    if st.st_size > MAX_CFG_BYTES:
         sys.exit(1)
     f = os.fdopen(fd, "r", encoding="utf-8")
     fd = None
@@ -100,13 +104,16 @@ try:
     if len(raw.encode("utf-8")) > MAX_CFG_BYTES:
         sys.exit(1)
     c = json.loads(raw)
+except FileNotFoundError:
+    sys.exit(2)
 except Exception:
+    sys.exit(1)
+finally:
     if fd is not None:
         try:
             os.close(fd)
         except OSError:
             pass
-    sys.exit(1)
 
 if not isinstance(c, dict):
     sys.exit(1)
@@ -152,7 +159,13 @@ print(api_key)
 print(web_base)
 print(public_url)
 PY
-) || fail "bad config"
+) || CFG_RC=$?
+case "$CFG_RC" in
+  0) ;;
+  2) fail "not configured" ;;
+  3) fail "unsafe config permissions" ;;
+  *) fail "bad config" ;;
+esac
 
 { IFS= read -r URL; IFS= read -r API_KEY; IFS= read -r WEB_BASE; IFS= read -r PUBLIC_URL; } <<<"$FIELDS"
 

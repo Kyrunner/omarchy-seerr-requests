@@ -74,8 +74,11 @@ banned by your own rate limiter.
 
 Auth is the `X-Api-Key` header, not Jellyfin's `MediaBrowser Token=` scheme.
 
-`backend.sh` verifies that the config path is a readable regular file (rejecting
-FIFOs and directories), validates that the four fields (`url`, `api_key`,
+`backend.sh` opens the config path once and verifies on the opened descriptor
+(`fstat`) that it is a regular file owned by the current effective UID with
+private permissions (`0600` or `0400`, refusing broader permissions or another
+owner with `unsafe config permissions` before reading any bytes) and within the
+64 KiB size cap. It then validates that the four fields (`url`, `api_key`,
 `web_base`, `public_url`) are strings (or `null` for optional fields) with no
 `\r`, `\n`, or `\x00`, reads the four fields one per line, and guards each on its
 own. That is deliberate, and the reason is a bug this plugin shipped: a
@@ -221,7 +224,7 @@ existing backlog.
 | n pending | logo + accent-coloured badge with the count, `99+` above 99 |
 | failing < 45s, nothing known yet | hidden — the boot case, before the first poll lands |
 | failing < 45s, queue known | unchanged: last known count, unmarked — only the hover tooltip flags it as stale |
-| not configured | dimmed logo + red `!` badge, popup explains where the config goes |
+| not configured / bad config / unsafe config permissions | dimmed logo + red `!` badge, popup explains the fix |
 | unreachable / auth failed for 45s | dimmed logo + red `!` badge, popup names which |
 
 Failure must not render as "no requests." A dead API key looking identical to a

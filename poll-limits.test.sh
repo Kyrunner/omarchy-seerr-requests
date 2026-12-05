@@ -231,6 +231,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 cfg_path = os.path.join(work, "cfg1.json")
 with open(cfg_path, "w") as f:
     json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
+os.chmod(cfg_path, 0o600)
 
 dbus_sock = os.path.join(work, "dbus1.sock")
 dbus_srv, dbus_t = _start_stub_dbus(dbus_sock)

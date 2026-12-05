@@ -213,14 +213,17 @@ Panel {
           Text {
             textFormat: Text.PlainText
             Layout.fillWidth: true
-            // Both config faults get a next step. "bad config" means the file is
-            // there but unusable, which is a different fix from "write one".
+            // Config faults get a next step. Each failure names its own fix.
             visible: seerr.faulted
-                     && (seerr.error === "not configured" || seerr.error === "bad config")
+                     && (seerr.error === "not configured"
+                         || seerr.error === "bad config"
+                         || seerr.error === "unsafe config permissions")
             text: seerr.error === "not configured"
                   ? "Create ~/.config/omarchy-seerr/config.json with url, api_key and web_base."
-                  : "~/.config/omarchy-seerr/config.json needs a url and an api_key. "
-                    + "The field names must be exactly that — replace only the values."
+                  : (seerr.error === "unsafe config permissions"
+                     ? "Ensure ~/.config/omarchy-seerr/config.json is owned by you and run: chmod 600 ~/.config/omarchy-seerr/config.json"
+                     : "~/.config/omarchy-seerr/config.json needs a url and an api_key. "
+                       + "The field names must be exactly that — replace only the values.")
             color: root.dim
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption

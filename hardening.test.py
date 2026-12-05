@@ -409,6 +409,7 @@ class HardeningTests(unittest.TestCase):
         cfg = os.path.join(self.tmp.name, "cfg.json")
         with open(cfg, "w") as f:
             json.dump({"url": "https://127.0.0.1:1", "api_key": "k", "public_url": ""}, f)
+        os.chmod(cfg, 0o600)
 
         # Fake timeout returning 124 and 137
         for exit_code in (124, 137):
@@ -446,6 +447,7 @@ class HardeningTests(unittest.TestCase):
             cfg2 = os.path.join(self.tmp.name, "cfg_term.json")
             with open(cfg2, "w") as f:
                 json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "k", "public_url": ""}, f)
+            os.chmod(cfg2, 0o600)
             env = os.environ.copy()
             env["OMARCHY_SEERR_CONFIG"] = cfg2
             env["XDG_STATE_HOME"] = self.state_home
@@ -733,6 +735,7 @@ class HardeningTests(unittest.TestCase):
                 cfg.update(extra)
                 with open(cfg_path, "w") as f:
                     json.dump(cfg, f)
+                os.chmod(cfg_path, 0o600)
                 proc = subprocess.run(
                     [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
                     env=env,
@@ -753,6 +756,7 @@ class HardeningTests(unittest.TestCase):
                     {"url": api_origin, "api_key": "admin-secret", "web_base": web_origin},
                     f,
                 )
+            os.chmod(cfg_path, 0o600)
             proc_lan = subprocess.run(
                 [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
                 env=env,
@@ -781,6 +785,7 @@ class HardeningTests(unittest.TestCase):
                     },
                     f,
                 )
+            os.chmod(cfg_path, 0o600)
             proc_pub = subprocess.run(
                 [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
                 env=env,
@@ -923,6 +928,7 @@ class HardeningTests(unittest.TestCase):
             cfg = os.path.join(self.tmp.name, "ro_cfg.json")
             with open(cfg, "w") as f:
                 json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "test-key", "public_url": ""}, f)
+            os.chmod(cfg, 0o600)
             env = dict(os.environ, OMARCHY_SEERR_CONFIG=cfg, XDG_STATE_HOME=self.state_home)
 
             # Both backend.sh and poll.py refuse write/unknown subcommands pre-network.
@@ -1401,6 +1407,7 @@ class HardeningTests(unittest.TestCase):
         cfg = os.path.join(self.tmp.name, "stage_cfg.json")
         with open(cfg, "w") as f:
             json.dump({"url": "https://127.0.0.1:%d" % port, "api_key": "secret-key", "public_url": ""}, f)
+        os.chmod(cfg, 0o600)
 
         base_env = os.environ.copy()
         base_env["OMARCHY_SEERR_CONFIG"] = cfg
@@ -2327,6 +2334,7 @@ class HardeningTests(unittest.TestCase):
         cfg_env = os.path.join(self.tmp.name, "env_iso_cfg.json")
         with open(cfg_env, "w") as f:
             json.dump({"url": "https://127.0.0.1:%d" % port_env, "api_key": "k-env"}, f)
+        os.chmod(cfg_env, 0o600)
         sock_env = os.path.join(self.tmp.name, "dbus_env_iso.sock")
         dse, dte, rec_env, _ = self._start_fake_dbus(sock_env)
         try:
@@ -2937,6 +2945,184 @@ assert.equal(okItems[0].web_url, "https://seerr.example/movie/6");
         )
         res = subprocess.run(["node", "-e", node_test], capture_output=True, text=True, timeout=5)
         self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_config_file_ownership_and_private_permissions_validated_on_open(self):
+        hits = []
+
+        class StubSeerr(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append((self.path, self.headers.get("X-Api-Key", "")))
+                if self.path == "/api/v1/request/count":
+                    _send_json(self, 200, {"pending": 0})
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv, port = _start_tls_http_server(StubSeerr, self._cert, self._key)
+        cfg = os.path.join(self.tmp.name, "perm_cfg.json")
+        cfg_data = {"url": "https://127.0.0.1:%d" % port, "api_key": "admin-secret", "public_url": ""}
+        base_env = dict(os.environ, OMARCHY_SEERR_CONFIG=cfg, XDG_STATE_HOME=self.state_home)
+        try:
+            # 1. Every non-private / group / other / executable / special-bit mode
+            #    must be refused before reading or sending the key.
+            with open(cfg, "w") as f:
+                json.dump(cfg_data, f)
+            for bad_mode in (0o644, 0o640, 0o604, 0o660, 0o620, 0o602, 0o601, 0o700, 0o444, 0o440, 0o1600, 0o2600):
+                hits.clear()
+                os.chmod(cfg, bad_mode)
+                proc = subprocess.run(
+                    [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc.returncode, 1, oct(bad_mode))
+                payload = json.loads(proc.stdout.strip())
+                self.assertFalse(payload["ok"], oct(bad_mode))
+                self.assertEqual(payload["error"], "unsafe config permissions", oct(bad_mode))
+                self.assertEqual(hits, [], "key must never be used for mode %s" % oct(bad_mode))
+
+            # 2. Private owner-only modes (0600 and 0400) are accepted.
+            for good_mode in (0o600, 0o400):
+                hits.clear()
+                os.chmod(cfg, good_mode)
+                try:
+                    proc = subprocess.run(
+                        [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                finally:
+                    os.chmod(cfg, 0o600)
+                self.assertEqual(proc.returncode, 0, (oct(good_mode), proc.stdout, proc.stderr))
+                payload = json.loads(proc.stdout.strip())
+                self.assertTrue(payload["ok"], oct(good_mode))
+                self.assertTrue(any(k == "admin-secret" for _, k in hits), oct(good_mode))
+
+            # 3. Symlink target is validated on the opened file descriptor.
+            link = os.path.join(self.tmp.name, "perm_cfg_link.json")
+            os.symlink(cfg, link)
+            link_env = dict(base_env, OMARCHY_SEERR_CONFIG=link)
+            hits.clear()
+            os.chmod(cfg, 0o644)
+            proc_lbad = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=link_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_lbad.returncode, 1)
+            self.assertEqual(json.loads(proc_lbad.stdout.strip())["error"], "unsafe config permissions")
+            self.assertEqual(hits, [])
+
+            os.chmod(cfg, 0o600)
+            proc_lok = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=link_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_lok.returncode, 0, proc_lok.stdout)
+            self.assertTrue(json.loads(proc_lok.stdout.strip())["ok"])
+
+            # 4. Ownership mismatch is rejected even when mode is strictly 0600.
+            site_uid = os.path.join(self.tmp.name, "site_uid")
+            os.makedirs(site_uid, exist_ok=True)
+            with open(os.path.join(site_uid, "sitecustomize.py"), "w") as f:
+                f.write("import os\n_orig = os.geteuid\nos.geteuid = lambda: _orig() + 1\n")
+            hits.clear()
+            uid_env = dict(base_env, PYTHONPATH=site_uid)
+            proc_uid = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=uid_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_uid.returncode, 1)
+            self.assertEqual(json.loads(proc_uid.stdout.strip())["error"], "unsafe config permissions")
+            self.assertEqual(hits, [])
+
+            # 5. Validation happens via os.fstat on the opened fd, never pre-open os.stat/os.lstat.
+            site_nostat = os.path.join(self.tmp.name, "site_nostat")
+            os.makedirs(site_nostat, exist_ok=True)
+            with open(os.path.join(site_nostat, "sitecustomize.py"), "w") as f:
+                f.write(
+                    "import os\n"
+                    "TARGET = os.environ['SEERR_NOSTAT_TARGET']\n"
+                    "_orig_stat = os.stat\n"
+                    "_orig_lstat = os.lstat\n"
+                    "def _guard(fn):\n"
+                    "    def wrapped(p, *a, **kw):\n"
+                    "        if isinstance(p, (str, bytes, os.PathLike)) and os.fspath(p) == TARGET:\n"
+                    "            raise AssertionError('must validate via fstat on opened fd')\n"
+                    "        return fn(p, *a, **kw)\n"
+                    "    return wrapped\n"
+                    "os.stat = _guard(_orig_stat)\n"
+                    "os.lstat = _guard(_orig_lstat)\n"
+                )
+            hits.clear()
+            nostat_env = dict(base_env, PYTHONPATH=site_nostat, SEERR_NOSTAT_TARGET=cfg)
+            proc_nostat = subprocess.run(
+                [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                env=nostat_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_nostat.returncode, 0, proc_nostat.stdout + proc_nostat.stderr)
+            self.assertTrue(json.loads(proc_nostat.stdout.strip())["ok"])
+
+            # 6. Non-user-owned system file is rejected as unsafe config permissions.
+            if os.geteuid() != 0 and os.access("/etc/hosts", os.R_OK):
+                etc_env = dict(base_env, OMARCHY_SEERR_CONFIG="/etc/hosts")
+                proc_etc = subprocess.run(
+                    [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                    env=etc_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc_etc.returncode, 1)
+                self.assertEqual(json.loads(proc_etc.stdout.strip())["error"], "unsafe config permissions")
+
+            # 7. Unreadable 0000 file still fails as bad config without touching the network.
+            if os.geteuid() != 0:
+                hits.clear()
+                os.chmod(cfg, 0o000)
+                try:
+                    proc_unr = subprocess.run(
+                        [os.path.join(PLUGIN_DIR, "backend.sh"), "poll"],
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                finally:
+                    os.chmod(cfg, 0o600)
+                self.assertEqual(proc_unr.returncode, 1)
+                self.assertEqual(json.loads(proc_unr.stdout.strip())["error"], "bad config")
+                self.assertEqual(hits, [])
+
+            # 8. QML surfaces unsafe config permissions immediately with actionable guidance.
+            with open(os.path.join(PLUGIN_DIR, "SeerrService.qml"), "r", encoding="utf-8") as f:
+                svc_qml = f.read()
+            with open(os.path.join(PLUGIN_DIR, "Panel.qml"), "r", encoding="utf-8") as f:
+                panel_qml = f.read()
+            self.assertIn('svc.error === "unsafe config permissions"', svc_qml)
+            self.assertIn('seerr.error === "unsafe config permissions"', panel_qml)
+            self.assertIn("chmod 600 ~/.config/omarchy-seerr/config.json", panel_qml)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -29,12 +29,12 @@ Create `~/.config/omarchy-seerr/config.json`:
 Replace only the values on the right of each colon — the field names must
 stay exactly as written. Get the key from Settings → General → API Key in Seerr.
 
-`chmod 600` it — keep your Seerr API key private.
+`chmod 600` it — keep your Seerr API key private. `backend.sh` validates ownership and private permissions (`0600` or `0400`) on the opened file before reading the key, and refuses the config with `unsafe config permissions` otherwise.
 
 | Key | Meaning |
 |-----|---------|
 | `url` | Primary API endpoint (LAN or loopback; polled all day). Must be verified `https://` for every address (including loopback) — plain `http://` is never permitted, because Seerr's API key has administrator access and a loopback address does not authenticate the listening service or tunnel. For a single public endpoint, set `url` to it and omit `public_url`. |
-| `api_key` | Seerr API key (Settings → General → API Key). Note that Seerr's API key grants administrator access on the server even though this plugin only issues read-only `GET` requests — keep `config.json` `chmod 600` and use verified `https://` for all endpoints. |
+| `api_key` | Seerr API key (Settings → General → API Key). Note that Seerr's API key grants administrator access on the server even though this plugin only issues read-only `GET` requests — keep `config.json` owned by your user with `chmod 600` (enforced on open; `0600` or `0400` only) and use verified `https://` for all endpoints. |
 | `web_base` | Optional. Address used strictly for browser links, so a click works away from home. Must be `https://` (no userinfo, query, or fragment). Never used for API polling and never receives `api_key`. Defaults to `url`. |
 | `public_url` | Optional. Explicit verified `https://` API fallback used only when `url` is unreachable, so the widget keeps working away from home. Both `url` and `public_url` enforce TLS 1.2+ with CA chain and hostname verification before `X-Api-Key` is ever sent (install any private/LAN CA into the system trust store, e.g. `trust anchor`); environment proxies (`HTTP_PROXY`/`HTTPS_PROXY`) are ignored, redirects are refused, replies over 4 MiB are dropped, responses are capped to 50 items before processing (and 5 desktop notifications per poll), and each poll is bounded by a whole-worker deadline (`14s` in `poll.py`, `18s` `timeout` in `backend.sh`, and `20s` poll watchdog in the widget). Disabled by default (unset, `null`, or `""` never falls back to `web_base`) — set `public_url` explicitly if you want API failover outside the LAN. |
 
@@ -135,7 +135,7 @@ refused pre-network with `unknown command` — all request approvals and decline
 go through Seerr's web UI. Internally the widget uses `--stage-notify`,
 `dispatch-notify`, and `cancel-notify` (`dispatch-notify` and `cancel-notify`
 never read `config.json` or receive `api_key`). Failures are distinct on purpose
-— `not configured`, `bad config`, `url must be https`, `public_url must be
+— `not configured`, `bad config`, `unsafe config permissions`, `url must be https`, `public_url must be
 https`, `unreachable`, `auth failed`, `tls verify failed`, `invalid response`,
 `poll timed out`, `timed out`, `unknown command`, `invalid notify stage`,
 `invalid notify dispatch`, `invalid notify cancel`, `notify cancel failed`,

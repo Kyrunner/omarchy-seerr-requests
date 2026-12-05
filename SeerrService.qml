@@ -25,6 +25,7 @@ Item {
   readonly property bool faulted: readiness.faulted
                                   || svc.error === "not configured"
                                   || svc.error === "bad config"
+                                  || svc.error === "unsafe config permissions"
 
   readonly property int count: requests ? requests.length : 0
   readonly property string barSummary: {

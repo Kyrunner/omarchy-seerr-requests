@@ -149,7 +149,12 @@ run() { # name, expected-substring, config-json ("" means no config file at all)
   local name="$1" want="$2" cfg="$3" out
   shift 3
   rm -f "$WORK/seen-key.txt"
-  if [ -z "$cfg" ]; then rm -f "$WORK/config.json"; else printf '%s' "$cfg" >"$WORK/config.json"; fi
+  if [ -z "$cfg" ]; then
+    rm -f "$WORK/config.json"
+  else
+    printf '%s' "$cfg" >"$WORK/config.json"
+    chmod 0600 "$WORK/config.json"
+  fi
   out=$(OMARCHY_SEERR_CONFIG="$WORK/config.json" "$PLUGIN/backend.sh" "$@" 2>&1)
   if [[ "$out" == *"$want"* ]]; then
     pass=$((pass + 1)); printf '  ok    %s\n' "$name"
@@ -199,6 +204,83 @@ if [[ "$out_dir" == *'"error":"bad config"'* ]]; then
   pass=$((pass + 1)); echo "  ok    directory config path rejected"
 else
   fail=$((fail + 1)); echo "  FAIL  directory config path: got $out_dir"
+fi
+
+echo "config file ownership and permissions:"
+VALID_CFG="{\"url\":\"$U\",\"api_key\":\"$GOOD_KEY\",\"web_base\":\"https://web.example\"}"
+for bad_mode in 0644 0640 0604 0660 0620 0602 0601 0700 0444 0440 1600 2600; do
+  rm -f "$WORK/seen-key.txt" "$WORK/perm-cfg.json"
+  printf '%s' "$VALID_CFG" >"$WORK/perm-cfg.json"
+  chmod "$bad_mode" "$WORK/perm-cfg.json"
+  out_perm=$(OMARCHY_SEERR_CONFIG="$WORK/perm-cfg.json" "$PLUGIN/backend.sh" 2>&1)
+  rc_perm=$?
+  if [ "$rc_perm" -ne 0 ] && [[ "$out_perm" == *'"error":"unsafe config permissions"'* ]] && [ ! -e "$WORK/seen-key.txt" ]; then
+    pass=$((pass + 1)); printf '  ok    mode %s config rejected pre-network\n' "$bad_mode"
+  else
+    fail=$((fail + 1)); printf '  FAIL  mode %s config (rc=%s, seen=%s): got %s\n' "$bad_mode" "$rc_perm" "$([ -e "$WORK/seen-key.txt" ] && echo yes || echo no)" "$out_perm"
+  fi
+done
+
+# Mode 0400 (read-only owner-only) is strictly private and accepted.
+rm -f "$WORK/seen-key.txt" "$WORK/ro-cfg.json"
+printf '%s' "$VALID_CFG" >"$WORK/ro-cfg.json"
+chmod 0400 "$WORK/ro-cfg.json"
+out_ro=$(OMARCHY_SEERR_CONFIG="$WORK/ro-cfg.json" "$PLUGIN/backend.sh" 2>&1)
+rc_ro=$?
+chmod 0600 "$WORK/ro-cfg.json"
+if [ "$rc_ro" -eq 0 ] && [[ "$out_ro" == *'"ok": true'* ]] && [ "$(cat "$WORK/seen-key.txt" 2>/dev/null)" = "$GOOD_KEY" ]; then
+  pass=$((pass + 1)); echo "  ok    mode 0400 owner-only config accepted"
+else
+  fail=$((fail + 1)); echo "  FAIL  mode 0400 config (rc=$rc_ro): got $out_ro"
+fi
+
+# Symlink pointing to a broadly readable target is rejected on the opened fd;
+# symlink pointing to a private 0600 user-owned file is accepted.
+rm -f "$WORK/seen-key.txt" "$WORK/link-target.json" "$WORK/link-cfg.json"
+printf '%s' "$VALID_CFG" >"$WORK/link-target.json"
+chmod 0644 "$WORK/link-target.json"
+ln -s "$WORK/link-target.json" "$WORK/link-cfg.json"
+out_link_bad=$(OMARCHY_SEERR_CONFIG="$WORK/link-cfg.json" "$PLUGIN/backend.sh" 2>&1)
+rc_link_bad=$?
+if [ "$rc_link_bad" -ne 0 ] && [[ "$out_link_bad" == *'"error":"unsafe config permissions"'* ]] && [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    symlink to mode 0644 config rejected pre-network"
+else
+  fail=$((fail + 1)); echo "  FAIL  symlink to 0644 (rc=$rc_link_bad): got $out_link_bad"
+fi
+chmod 0600 "$WORK/link-target.json"
+out_link_ok=$(OMARCHY_SEERR_CONFIG="$WORK/link-cfg.json" "$PLUGIN/backend.sh" 2>&1)
+rc_link_ok=$?
+if [ "$rc_link_ok" -eq 0 ] && [[ "$out_link_ok" == *'"ok": true'* ]]; then
+  pass=$((pass + 1)); echo "  ok    symlink to mode 0600 owner-only config accepted"
+else
+  fail=$((fail + 1)); echo "  FAIL  symlink to 0600 (rc=$rc_link_ok): got $out_link_ok"
+fi
+
+# Wrong owner is rejected even when mode is strictly 0600 (via sitecustomize
+# shifting os.geteuid on the opened-fd fstat check).
+mkdir -p "$WORK/site_uid"
+cat >"$WORK/site_uid/sitecustomize.py" <<'PY'
+import os
+_real_geteuid = os.geteuid
+os.geteuid = lambda: _real_geteuid() + 1
+PY
+rm -f "$WORK/seen-key.txt"
+out_uid=$(PYTHONPATH="$WORK/site_uid" OMARCHY_SEERR_CONFIG="$WORK/link-target.json" "$PLUGIN/backend.sh" 2>&1)
+rc_uid=$?
+if [ "$rc_uid" -ne 0 ] && [[ "$out_uid" == *'"error":"unsafe config permissions"'* ]] && [ ! -e "$WORK/seen-key.txt" ]; then
+  pass=$((pass + 1)); echo "  ok    non-owner config rejected even with mode 0600"
+else
+  fail=$((fail + 1)); echo "  FAIL  non-owner 0600 config (rc=$rc_uid): got $out_uid"
+fi
+
+if [ "$(id -u)" -ne 0 ] && [ -r /etc/hosts ]; then
+  out_etc=$(OMARCHY_SEERR_CONFIG="/etc/hosts" "$PLUGIN/backend.sh" 2>&1)
+  rc_etc=$?
+  if [ "$rc_etc" -ne 0 ] && [[ "$out_etc" == *'"error":"unsafe config permissions"'* ]]; then
+    pass=$((pass + 1)); echo "  ok    root-owned readable file rejected as unsafe config permissions"
+  else
+    fail=$((fail + 1)); echo "  FAIL  root-owned file (rc=$rc_etc): got $out_etc"
+  fi
 fi
 
 echo "credentials:"
@@ -400,6 +482,7 @@ t.start()
 cfg = os.path.join(work, "proxy-cfg.json")
 with open(cfg, "w") as f:
     json.dump({"url": "https://127.0.0.1:%d" % tls_port, "api_key": key, "public_url": ""}, f)
+os.chmod(cfg, 0o600)
 
 env = os.environ.copy()
 env["OMARCHY_SEERR_CONFIG"] = cfg
